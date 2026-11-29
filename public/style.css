@@ -3526,6 +3526,13 @@ tr[data-hops]:hover { background: rgba(59,130,246,0.1); }
 .analytics-chart-card canvas { max-width: 100%; height: auto; display: block; }
 .analytics-chart-card h4 { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: var(--text-muted); margin-bottom: 4px; }
 .analytics-chart-desc { font-size: 10px; color: var(--text-muted); margin-bottom: 8px; font-style: italic; }
+.battery-reported-by { font-size: 12px; margin-bottom: 8px; }
+.ns-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--space-sm, 8px) var(--space-md, 16px); }
+.ns-chart { min-width: 0; }
+.ns-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; }
+.ns-head span { color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* .analytics-chart-card svg makes chart SVGs block-level and auto-height; icons stay inline at 1em. */
+.analytics-chart-card svg.ph-icon { display: inline-block; width: 1em; height: 1em; max-width: none; }
 .analytics-heatmap { display: grid; grid-template-columns: 40px repeat(24, 1fr); gap: 2px; }
 .analytics-heatmap-cell { aspect-ratio: 1; border-radius: 2px; cursor: default; }
 .analytics-heatmap-label { font-size: 10px; color: var(--text-muted); display: flex; align-items: center; }
@@ -5898,3 +5905,87 @@ body.embed #app.app-fixed {
 .reported-links { display: flex; flex-wrap: wrap; gap: 6px; }
 .reported-links .btn-primary { text-decoration: none; padding: 4px 10px; font-size: 12px; }
 .reported-table td { white-space: normal; }
+
+/* Battery & temperature layer on the map (map-power.js). The tag is centred on
+ * the repeater's position; the leading dot carries the charge level, and the
+ * battery glyph and percentage repeat it so colour is never the only signal. */
+.mp-marker { background: none; border: none; }
+.mp-tag {
+  position: absolute; transform: translate(-50%, -50%);
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 3px 7px 3px 5px; border-radius: 6px;
+  background: var(--surface-1); color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  font: 600 0.75rem/1.2 var(--mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.mp-tag.mp-old { opacity: 0.55; }
+.mp-part { display: inline-flex; align-items: center; gap: 3px; }
+.mp-part b { font-weight: 600; }
+.mp-age { color: var(--text-muted); font-weight: 400; font-size: 0.6875rem; }
+.mp-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; background: var(--text-muted); }
+.mp-dot.mp-level-ok { background: var(--status-green); }
+.mp-dot.mp-level-low { background: var(--status-yellow); }
+.mp-dot.mp-level-critical { background: var(--status-red); }
+.mp-batt { width: 7px; height: 13px; fill: currentColor; }
+.mp-batt .mp-batt-case { fill: none; stroke: currentColor; stroke-width: 1.2; }
+.mp-level-ok .mp-batt { color: var(--status-green-text); }
+.mp-level-low .mp-batt { color: var(--status-yellow-text); }
+.mp-level-critical .mp-batt { color: var(--status-red-text); }
+.mp-level-none .mp-batt { color: var(--text-muted); }
+.mp-thermo { width: 7px; height: 13px; fill: currentColor; stroke: currentColor; }
+.mp-thermo .mp-thermo-case { fill: none; stroke-width: 1.1; }
+.mp-temp { color: var(--text); }
+.mp-opts { margin-top: 6px; }
+.mp-within-label { margin-top: 4px; font-size: 12px; color: var(--text-muted); cursor: default; }
+.mp-legend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11px; color: var(--text-muted); margin-top: 6px; }
+.mp-legend .mp-dot { margin-right: 4px; vertical-align: -1px; }
+.mp-note { font-size: 11px; color: var(--text-muted); margin-top: 4px; }
+.mp-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.mc-section [hidden] { display: none !important; }
+.mp-volts { font-weight: 400; color: var(--text-muted); margin-left: 3px; }
+
+/* ── Community polling (node-monitors.js) ───────────────────────────────── */
+.nm-head-sum { text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: 6px; font-size: 12px; }
+.nm-badge {
+  display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11px; font-weight: 600;
+  border: 1px solid var(--border); color: var(--text); white-space: nowrap; vertical-align: baseline;
+}
+.nm-route { color: var(--text-muted); font-weight: 500; }
+.nm-route-unconfirmed { color: var(--status-yellow-text); border-color: currentColor; cursor: help; }
+.nm-role-polling { color: var(--status-green-text); border-color: currentColor; background: color-mix(in srgb, var(--status-green-text) 10%, transparent); }
+.nm-role-standby { color: var(--link-color); border-color: currentColor; }
+.nm-role-paused, .nm-paused-text { color: var(--status-red-text); }
+.nm-role-paused { border-color: currentColor; }
+.nm-role-warn { color: var(--status-yellow-text); border-color: currentColor; }
+.nm-role-bad { color: var(--status-red-text); border-color: currentColor; }
+.nm-role-muted { color: var(--text-muted); }
+.nm-rows { display: flex; flex-direction: column; }
+.nm-row { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.nm-row:last-child { border-bottom: none; }
+.nm-row-dim { opacity: .75; }
+.nm-row-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; font-size: 13px; }
+.nm-name { font-weight: 600; }
+.nm-row-role { margin-left: auto; }
+.nm-row-detail { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+.nm-note { font-size: 12px; color: var(--text-muted); margin: 4px 0 8px; }
+.nm-banner {
+  padding: 8px 12px; margin-bottom: 12px; border-radius: 8px; font-size: 13px; line-height: 1.4;
+  border: 1px solid var(--status-red); background: color-mix(in srgb, var(--status-red) 10%, transparent);
+}
+.nm-banner-bad { border-color: var(--status-red); }
+.nm-banner-warn { border-color: var(--status-yellow); background: color-mix(in srgb, var(--status-yellow) 12%, transparent); }
+.nm-table { font-size: 12px; }
+.nm-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 12px; }
+.nm-stat { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; }
+.nm-stat b { font-size: 16px; }
+.nm-stat span { font-size: 12px; color: var(--text-muted); }
+.nm-policy-list { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0 0 8px; font-size: 13px; }
+.nm-policy-list dt { color: var(--text-muted); }
+.nm-policy-list dd { margin: 0; }
+@media (max-width: 480px) {
+  .nm-policy-list { grid-template-columns: 1fr; }
+  .nm-policy-list dd { margin-bottom: 6px; }
+  .nm-row-role { margin-left: 0; }
+}
