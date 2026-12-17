@@ -632,20 +632,25 @@ func main() {
 		log.Printf("[regions] auto-derived region keys enabled: refreshing every %v, cap %d", interval, cfg.AutoRegionKeysMaxDerived())
 	}
 
-	// Hourly WAL checkpoint to prevent unbounded WAL growth.
-	// TRUNCATE resets the WAL file to zero bytes when all frames are flushed;
-	// if the server's read connection holds frames, remaining pages stay in the
-	// WAL until the next tick. Staggered 30s after startup to avoid competing
+	// WAL checkpoint to keep the WAL from growing without bound: hourly, and
+	// sooner once the WAL passes walCheckpointBytes, checked every 5 minutes.
+	// Each run waits up to walCheckpointWait for the server's long reads to
+	// finish (Store.Checkpoint). Staggered 30s after startup to avoid competing
 	// with the initial burst of ingest writes.
-	walCheckpointTicker := time.NewTicker(1 * time.Hour)
+	walCheckTicker := time.NewTicker(5 * time.Minute)
 	go func() {
 		time.Sleep(30 * time.Second)
 		store.Checkpoint()
-		for range walCheckpointTicker.C {
-			store.Checkpoint()
+		last := time.Now()
+		for range walCheckTicker.C {
+			if walCheckpointDue(time.Since(last), store.walBytes()) {
+				store.Checkpoint()
+				last = time.Now()
+			}
 		}
 	}()
-	log.Printf("[db] WAL checkpoint scheduled every 1h")
+	log.Printf("[db] WAL checkpoint scheduled hourly, or when the WAL passes %d MB (checked every 5m, waits up to %v for readers)",
+		walCheckpointBytes>>20, walCheckpointWait)
 
 	// Daily planner statistics refresh (#2058), in two parts.
 	//
@@ -803,7 +808,7 @@ func main() {
 	}
 	statsTicker.Stop()
 	pruneQueueTicker.Stop()
-	walCheckpointTicker.Stop()
+	walCheckTicker.Stop()
 	stopWatchdog()
 	// A deploy is a SIGTERM, which is exactly the case that used to lose
 	// the tally: save before the process goes away rather than leaving up

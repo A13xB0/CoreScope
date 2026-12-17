@@ -2021,20 +2021,91 @@ func (s *Store) hasPlannerStats() bool {
 	return n > 0
 }
 
-// Checkpoint runs a WAL checkpoint (TRUNCATE mode).
-// Returns the number of WAL frames checkpointed (0 if WAL was already empty).
+// walCheckpointWait is how long a checkpoint waits for readers. A TRUNCATE
+// checkpoint can only copy and reset the WAL once no reader still needs an
+// older snapshot; it waits for them through the busy handler. Readers that
+// start during the wait see the newest snapshot (this connection is the only
+// writer, and it is busy here), so they do not hold it up: the wait only has
+// to outlast the slowest request already running in the server. With the
+// connection's normal 5 s busy_timeout it never did on a busy server, and the
+// WAL grew without bound (16 GB beside a 5 GB database). Ingest buffers while
+// it waits, as it does for the startup ANALYZE.
+const walCheckpointWait = 90 * time.Second
+
+// walCheckpointBytes is the WAL size that brings the next checkpoint forward
+// from the hourly one (walCheckpointDue).
+const walCheckpointBytes = 512 << 20
+
+// Checkpoint runs a WAL checkpoint (TRUNCATE mode), waiting up to
+// walCheckpointWait for readers on older snapshots to finish.
+// Returns the number of WAL frames checkpointed; 0 when the WAL was empty, and
+// also when TRUNCATE completed and reset it.
 // TRUNCATE resets the WAL file to zero bytes when all frames are checkpointed;
-// if active readers hold frames, it checkpoints what it can and leaves the rest.
+// if a reader still holds frames when the wait runs out, it checkpoints what it
+// can and leaves the rest for the next run.
 func (s *Store) Checkpoint() int {
-	var busy, walFrames, checkpointed int
-	if err := s.db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &walFrames, &checkpointed); err != nil {
+	n, _ := s.checkpointWithin(walCheckpointWait)
+	return n
+}
+
+// checkpointWithin runs PRAGMA wal_checkpoint(TRUNCATE) with the busy timeout
+// raised to wait on its own connection, and puts the timeout back after.
+// blocked reports that readers outlasted the wait.
+func (s *Store) checkpointWithin(wait time.Duration) (checkpointed int, blocked bool) {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx) // the store's single connection
+	if err != nil {
 		log.Printf("[db] WAL checkpoint error: %v", err)
+		return 0, false
+	}
+	defer conn.Close()
+	var prev int64
+	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&prev); err != nil {
+		log.Printf("[db] WAL checkpoint error: %v", err)
+		return 0, false
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", wait.Milliseconds())); err != nil {
+		log.Printf("[db] WAL checkpoint error: %v", err)
+		return 0, false
+	}
+	defer func() {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", prev)); err != nil {
+			log.Printf("[db] restoring busy_timeout after WAL checkpoint: %v", err)
+		}
+	}()
+
+	start, before := time.Now(), s.walBytes()
+	var busy, walFrames int
+	if err := conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &walFrames, &checkpointed); err != nil {
+		log.Printf("[db] WAL checkpoint error: %v", err)
+		return 0, false
+	}
+	// A TRUNCATE that completes reports 0/0 frames: the WAL is gone. So the
+	// log gives the file size before and after as well.
+	if before > 0 || busy != 0 {
+		log.Printf("[db] WAL checkpoint: %d/%d frames checkpointed, WAL %d MB -> %d MB in %v (blocked=%v)",
+			checkpointed, walFrames, before>>20, s.walBytes()>>20, time.Since(start).Round(time.Millisecond), busy != 0)
+	}
+	return checkpointed, busy != 0
+}
+
+// walBytes is the size of the WAL file, 0 when it is missing or unreadable.
+func (s *Store) walBytes() int64 {
+	if s.path == "" {
 		return 0
 	}
-	if walFrames > 0 {
-		log.Printf("[db] WAL checkpoint: %d/%d frames checkpointed (blocked=%v)", checkpointed, walFrames, busy != 0)
+	fi, err := os.Stat(s.path + "-wal")
+	if err != nil {
+		return 0
 	}
-	return checkpointed
+	return fi.Size()
+}
+
+// walCheckpointDue reports whether the scheduler should checkpoint now: an
+// hour after the last run, or sooner once the WAL has passed
+// walCheckpointBytes (the last run was blocked, or ingest is heavy).
+func walCheckpointDue(sinceLast time.Duration, walBytes int64) bool {
+	return sinceLast >= time.Hour || walBytes >= walCheckpointBytes
 }
 
 // BackfillPathJSONAsync launches the path_json backfill in a background goroutine.
