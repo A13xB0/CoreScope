@@ -390,6 +390,28 @@ type dataAdvert struct {
 	Hash    string `json:"channelHashHex"`
 }
 
+// dataObservationsSQL reads the observations of a range of transmission ids
+// (args lo, hi) with the observer's id.
+//
+// The join is a CROSS JOIN, which in SQLite keeps observations as the outer
+// loop. As a plain JOIN the planner walked the observers and searched each
+// one's observations by observer_idx, every observation that observer ever
+// made, and filtered on transmission_id afterwards: 10 s for one 2000-packet
+// chunk on production data, against 13 ms through the transmission_id range.
+// That made a 7-day fill take 2h40m and hold long reads open all the while.
+func dataObservationsSQL(isV3, hasResolvedPath bool) string {
+	observer, join := "o.observer_id", ""
+	if isV3 {
+		observer, join = "obs.id", " CROSS JOIN observers obs ON obs.idx = o.observer_idx"
+	}
+	resolved := "''"
+	if hasResolvedPath {
+		resolved = "COALESCE(o.resolved_path, '')"
+	}
+	return `SELECT o.transmission_id, ` + observer + `, COALESCE(o.direction, ''), COALESCE(o.path_json, ''), ` + resolved + `
+		FROM observations o` + join + ` WHERE o.transmission_id BETWEEN ? AND ?`
+}
+
 // readPackets reads transmissions matching where, with every observation.
 //
 // It reads every packet of the window, so the JSON columns are scanned as
@@ -457,16 +479,7 @@ func (d *dataService) readPackets(ctx context.Context, where string, args ...any
 	if err := rows.Err(); err != nil || len(out) == 0 {
 		return out, err
 	}
-	observer, join := "o.observer_id", ""
-	if d.db.isV3 {
-		observer, join = "obs.id", " JOIN observers obs ON obs.idx = o.observer_idx"
-	}
-	resolved := "''"
-	if d.db.hasResolvedPath {
-		resolved = "COALESCE(o.resolved_path, '')"
-	}
-	orows, err := d.db.conn.QueryContext(ctx, `SELECT o.transmission_id, `+observer+`, COALESCE(o.direction, ''), COALESCE(o.path_json, ''), `+resolved+`
-		FROM observations o`+join+` WHERE o.transmission_id BETWEEN ? AND ?`, lo, hi)
+	orows, err := d.db.conn.QueryContext(ctx, dataObservationsSQL(d.db.isV3, d.db.hasResolvedPath), lo, hi)
 	if err != nil {
 		return nil, err
 	}
