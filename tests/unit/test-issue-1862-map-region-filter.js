@@ -10,6 +10,7 @@
  */
 'use strict';
 const vm = require('vm');
+const { loadApiBase } = require('./api-base-sandbox');
 const fs = require('fs');
 const assert = require('assert');
 
@@ -50,7 +51,16 @@ function makeSandbox(stored) {
   };
   ctx.window.L = ctx.L;
   vm.createContext(ctx);
+  loadApiBase(ctx);
   vm.runInContext(fs.readFileSync('public/roles.js', 'utf8'), ctx);
+  for (const k of Object.keys(ctx.window)) ctx[k] = ctx.window[k];
+  // map.js's render path (index.html order) uses the tile-provider module's
+  // hooks. Stub the two the sandbox needs — loading the full module would
+  // drag the Leaflet layer control into a mock that doesn't support it.
+  // (PR #2386 CI catch: map.js calls MC_isDarkTheme() during page render.)
+  ctx.window.MC_isDarkTheme = () => false;
+  ctx.window.MC_resolveTile = () => ({ type: 'light', id: null, url: 'https://tiles.example/{z}/{x}/{y}.png', attribution: 'test', maxZoom: 19, refUrl: null, invertFilter: null });
+  ctx.window.MC_attachAutoTiles = () => ({ group: {}, sync() {}, destroy() {} });
   for (const k of Object.keys(ctx.window)) ctx[k] = ctx.window[k];
   vm.runInContext(fs.readFileSync('public/map.js', 'utf8'), ctx);
   for (const k of Object.keys(ctx.window)) ctx[k] = ctx.window[k];
@@ -72,6 +82,20 @@ const COMPANION = { public_key: 'ff', role: 'companion' };
 console.log('\n=== map.js: region-scope filter (#1862) ===');
 {
   const m = makeSandbox().window.__meshcoreMapInternals;
+
+  for (const [label, coordinates, placed] of [
+    ['numeric positions including single-zero axes', [[51.48, 0], [0, -78.5], [51.48, 0.01], [-90, 180], [90, -180]], true],
+    ['absent or unsupported coordinate values', [[0, 0], [null, null], [null, 5], [4, undefined],
+      ['', 5], [4, ' '], ['0', 5], [true, 5], [4, []], [NaN, 5], [4, Infinity], [90.01, 5], [4, -180.01]], false],
+  ]) {
+    test('marker eligibility handles ' + label, () => {
+      for (const [lat, lon] of coordinates) {
+        const node = { ...DECLARED_ONLY, lat, lon, foreign: true };
+        const filters = { repeater: true, byteSize: 'all', scopeState: 'all', statusFilter: 'all', foreignOnly: true };
+        assert.strictEqual(m.nodePassesMapFilters(node, filters, {}), placed, String(lat) + ', ' + String(lon));
+      }
+    });
+  }
 
   test('exposes the region filter hooks', () => {
     assert.ok(m, '__meshcoreMapInternals not exposed');
@@ -261,6 +285,11 @@ console.log('\n=== map.js: region-scope filter (#1862) ===');
     assert.strictEqual(m.filters.scopeState, 'observed');
   });
 
+  test('a saved scope filter this build no longer offers starts on All', () => {
+    const m = makeSandbox({ 'meshcore-map-scope-filter': 'no-flood' }).window.__meshcoreMapInternals;
+    assert.strictEqual(m.filters.scopeState, 'all');
+  });
+
   test('with nothing stored the region filter starts on All', () => {
     const m = makeSandbox().window.__meshcoreMapInternals;
     assert.strictEqual(m.filters.regionScope, '');
@@ -341,6 +370,7 @@ async function makePage(opts) {
     escapeHtml: (s) => (s == null ? '' : String(s)).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'),
     timeAgo: () => 'now', truncate: (s) => s,
     onWS: () => {}, offWS: () => {}, debouncedOnWS: (fn) => fn,
+    createThrottledRefresher: () => ({ request() {}, onVisible() {}, cancel() {} }),
     localStorage: { getItem: k => (k in stored ? stored[k] : null), setItem: (k, v) => { stored[k] = String(v); }, removeItem: k => { delete stored[k]; } },
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
@@ -353,7 +383,14 @@ async function makePage(opts) {
   };
   ctx.window.L = L;
   vm.createContext(ctx);
+  loadApiBase(ctx);
   vm.runInContext(fs.readFileSync('public/roles.js', 'utf8'), ctx);
+  for (const k of Object.keys(ctx.window)) ctx[k] = ctx.window[k];
+  // Same tile-provider stubs as the first harness above — map.js page render
+  // depends on them (index.html load order).
+  ctx.window.MC_isDarkTheme = () => false;
+  ctx.window.MC_resolveTile = () => ({ type: 'light', id: null, url: 'https://tiles.example/{z}/{x}/{y}.png', attribution: 'test', maxZoom: 19, refUrl: null, invertFilter: null });
+  ctx.window.MC_attachAutoTiles = () => ({ group: {}, sync() {}, destroy() {} });
   for (const k of Object.keys(ctx.window)) ctx[k] = ctx.window[k];
   vm.runInContext(fs.readFileSync('public/map.js', 'utf8'), ctx);
   for (const k of Object.keys(ctx.window)) ctx[k] = ctx.window[k];

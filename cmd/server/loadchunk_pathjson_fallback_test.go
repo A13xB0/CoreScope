@@ -56,7 +56,7 @@ func createTestDBPathJSONNoResolvedPath(t *testing.T, relayPubkey, hopPrefix, fi
 		resolved_path TEXT
 	)`)
 	// PREFLIGHT: async=true reason="test fixture, in-memory tmpdir DB"
-	exec(`CREATE TABLE observers (rowid INTEGER PRIMARY KEY, id TEXT, name TEXT, iata TEXT, inactive INTEGER)`)
+	exec(`CREATE TABLE observers (idx INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT, iata TEXT, inactive INTEGER)`)
 	// Production nodes schema uses public_key (not pubkey) — getAllNodes /
 	// buildPrefixMap reads public_key, role, advert_count, first_seen.
 	// PREFLIGHT: async=true reason="test fixture, in-memory tmpdir DB"
@@ -109,11 +109,8 @@ func TestLoadChunked_ResolvesRelayHopsFromPathJSON_WhenResolvedPathEmpty(t *test
 	}
 	defer db.conn.Close()
 
-	if !db.hasResolvedPath {
-		t.Fatalf("setup: fixture should expose resolved_path column; hasResolvedPath=false")
-	}
-
 	store := NewPacketStore(db, &PacketStoreConfig{RetentionHours: 72})
+	trustOneByteHops(store)
 	// Empty graph is sufficient: a single prefix candidate resolves without
 	// neighbor-affinity disambiguation. Mirrors a freshly restarted server
 	// that has loaded its neighbor_edges snapshot before the packet load.
@@ -156,6 +153,7 @@ func TestLoadChunk_ResolvesRelayHopsFromPathJSON_WhenResolvedPathEmpty(t *testin
 		RetentionHours:  72,
 		HotStartupHours: 1, // hot load must NOT pick up the 48h-old row
 	})
+	trustOneByteHops(store)
 	store.graph.Store(NewNeighborGraph())
 
 	if err := store.LoadChunked(0); err != nil {

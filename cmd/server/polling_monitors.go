@@ -71,7 +71,7 @@ func (s *Server) handleNodeMonitors(w http.ResponseWriter, r *http.Request) {
 	pol := s.pollingPolicy(now)
 	claims, err := s.db.loadPollClaims(`c.node_id = ?`, []interface{}{node}, now.Add(-pollClaimShown), now)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, err)
 		return
 	}
 	el := electNode(node, claims[node], pol, now)
@@ -154,7 +154,7 @@ func (s *Server) handleObserverMonitors(w http.ResponseWriter, r *http.Request) 
 		`c.node_id IN (SELECT node_id FROM guest_polling_claims WHERE observer_id = ? AND last_seen >= ?)`,
 		[]interface{}{obs, shown.Format(guestKeyTimeLayout)}, shown, now)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, err)
 		return
 	}
 	type entry struct {
@@ -354,7 +354,7 @@ func (s *Server) handleGuestPollingSummary(w http.ResponseWriter, r *http.Reques
 	pol := s.pollingPolicy(now)
 	sum, err := s.db.GetPollingSummary(pol, now)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, err)
 		return
 	}
 	writeJSON(w, map[string]interface{}{"policy": policyJSON(pol, "", true), "summary": sum})

@@ -33,7 +33,7 @@ func ngTestStore(nodes []nodeInfo, packets []*StoreTx) *PacketStore {
 		hashCache:      make(map[string]*cachedResult),
 		collisionCache: make(map[string]*cachedResult),
 		chanCache:      make(map[string]*cachedResult),
-		distCache:      make(map[string]*cachedResult),
+		distCache:      make(map[string]*cachedDistance),
 		subpathCache:   make(map[string]*cachedResult),
 	}
 	ps.nodeCache = nodes
@@ -48,6 +48,7 @@ func ngFloatPtr(v float64) *float64 { return &v }
 func ngMakeTx(id int, payloadType int, decodedJSON string, obs []*StoreObs) *StoreTx {
 	tx := &StoreTx{
 		ID:           id,
+		RouteType:    ngIntPtr(RouteFlood),
 		PayloadType:  ngIntPtr(payloadType),
 		DecodedJSON:  decodedJSON,
 		Observations: obs,
@@ -302,11 +303,9 @@ func TestBuildNeighborGraph_JaccardScoring(t *testing.T) {
 	}
 }
 
-func TestBuildNeighborGraph_ConfidenceAutoResolve(t *testing.T) {
-	// Setup: NodeX has known neighbors N1, N2, N3 (resolved edges).
-	// CandidateA also has known neighbors N1, N2, N3 (high Jaccard with X).
-	// CandidateB has no known neighbors (Jaccard = 0).
-	// An ambiguous edge X↔prefix "a3" with candidates [A, B] should auto-resolve to A.
+// Sharing all its neighbours with the known end makes a candidate likely, not
+// certain: the edge stays ambiguous.
+func TestBuildNeighborGraph_SharedNeighboursNameNoCandidate(t *testing.T) {
 	nodes := []nodeInfo{
 		{Role: "repeater", PublicKey: "aaaa1111", Name: "NodeX"},
 		{Role: "repeater", PublicKey: "n1111111", Name: "N1"},
@@ -350,23 +349,17 @@ func TestBuildNeighborGraph_ConfidenceAutoResolve(t *testing.T) {
 	store := ngTestStore(nodes, txs)
 	g := BuildFromStore(store)
 
-	// The ambiguous edge X↔a300 should have been resolved to CandidateA
-	neighbors := g.Neighbors("aaaa1111")
-	foundA := false
-	for _, e := range neighbors {
-		other := e.NodeB
-		if e.NodeA != "aaaa1111" {
-			other = e.NodeA
+	var ambiguous *NeighborEdge
+	for _, e := range g.Neighbors("aaaa1111") {
+		if e.NodeA == "a3001111" || e.NodeB == "a3001111" {
+			t.Errorf("edge to candidate A: %+v", *e)
 		}
-		if other == "a3001111" {
-			foundA = true
-			if e.Ambiguous {
-				t.Error("edge should have been resolved (not ambiguous)")
-			}
+		if e.Ambiguous {
+			ambiguous = e
 		}
 	}
-	if !foundA {
-		t.Error("expected edge X↔CandidateA to be auto-resolved")
+	if ambiguous == nil || ambiguous.Count != 3 || len(ambiguous.Candidates) != 2 {
+		t.Fatalf("ambiguous edge = %+v, want 3 observations and both candidates", ambiguous)
 	}
 }
 
@@ -900,10 +893,11 @@ func BenchmarkBuildFromStore(b *testing.B) {
 	const numPackets = 1000
 	packets := make([]*StoreTx, 0, numPackets)
 	for i := 0; i < numPackets; i++ {
-		pt := 4 // ADVERT
+		pt, rt := PayloadADVERT, RouteFlood
 		packets = append(packets, &StoreTx{
 			ID:          i,
 			PayloadType: &pt,
+			RouteType:   &rt,
 			DecodedJSON: `{"pubKey":"aaaa1111"}`,
 			Observations: []*StoreObs{
 				withSignal(&StoreObs{ObserverID: "bbbb2222", PathJSON: `["cccc"]`, Timestamp: nowStr}, ngFloatPtr(-5.0), nil),
@@ -1050,5 +1044,177 @@ func TestBuildNeighborGraph_SkipsOwnTransmissions(t *testing.T) {
 		if e.NodeA == "aaaa1111" && e.NodeB == "obs00001" || e.NodeA == "obs00001" && e.NodeB == "aaaa1111" {
 			t.Errorf("empty-path tx row produced a zero-hop edge X↔Observer")
 		}
+	}
+}
+
+// ─── Direct-reception rule (SNR belongs to the node the observer heard) ──────
+
+func ngMakeRoutedTx(id, routeType, payloadType int, decodedJSON string, obs []*StoreObs) *StoreTx {
+	tx := ngMakeTx(id, payloadType, decodedJSON, obs)
+	tx.RouteType = ngIntPtr(routeType)
+	return tx
+}
+
+func ngEdge(g *NeighborGraph, a, b string) *NeighborEdge {
+	for _, e := range g.AllEdges() {
+		if (e.NodeA == a && e.NodeB == b) || (e.NodeA == b && e.NodeB == a) {
+			return e
+		}
+	}
+	return nil
+}
+
+var ngDirectNodes = []nodeInfo{
+	{Role: "repeater", PublicKey: "aaaa1111", Name: "NodeX"},
+	{Role: "repeater", PublicKey: "r1aabbcc", Name: "R1"},
+	{Role: "repeater", PublicKey: "r2bbccdd", Name: "R2"},
+	{Role: "repeater", PublicKey: "obs00001", Name: "Observer"},
+}
+
+// A flood GRP_TXT reports the last hop heard even after a key backfill
+// supplies its decoded message. Its payload cannot identify the originator.
+func TestBuildNeighborGraph_GroupTextNeedsNoPayloadDecode(t *testing.T) {
+	obs := []*StoreObs{ngMakeObs("obs00001", `["r1aa","r2bb"]`, nowStr, ngFloatPtr(-4))}
+	store := ngTestStore(ngDirectNodes, make([]*StoreTx, 1))
+	var graph *NeighborGraph
+	buildAllocs := func(decoded string) float64 {
+		return testing.AllocsPerRun(25, func() {
+			// Start every build with a fresh packet and a cold decoded cache.
+			store.packets[0] = ngMakeTx(1, PayloadGRP_TXT, decoded, obs)
+			graph = BuildFromStore(store)
+		})
+	}
+	empty := buildAllocs("")
+	message := buildAllocs(`{"type":"CHAN","channel":"fixture","sender":"demo","text":"test message","timestamp":42}`)
+	if message > empty+2 {
+		t.Errorf("group payload added %.0f allocations to a cold graph build (%.0f vs %.0f)", message-empty, message, empty)
+	}
+	edge := ngEdge(graph, "obs00001", "r2bbccdd")
+	if len(graph.edges) != 1 || edge == nil || edge.Count != 1 || edge.SNRCount != 1 || edge.SNRSum != -4 {
+		t.Fatalf("want just the observer-to-last-hop reception at -4 dB, got %v", graph.AllEdges())
+	}
+}
+
+// TRACE reuses the path bytes for per-hop SNR values (packetpath.PathBytesAreHops),
+// so they name no node and must build no edge.
+func TestBuildNeighborGraph_TraceBuildsNoEdges(t *testing.T) {
+	tx := ngMakeRoutedTx(1, RouteFlood, PayloadTRACE, "", []*StoreObs{
+		ngMakeObs("obs00001", `["r1aa"]`, nowStr, ngFloatPtr(-10)),
+	})
+	g := BuildFromStore(ngTestStore(ngDirectNodes, []*StoreTx{tx}))
+	if n := len(g.AllEdges()); n != 0 {
+		t.Fatalf("TRACE built %d edges, want 0", n)
+	}
+}
+
+// A direct route carries the REMAINING route: a forwarder removes itself
+// before retransmitting (firmware Mesh.cpp removeSelfFromPath), so the last
+// element is a node still to come, not the one the observer heard.
+func TestBuildNeighborGraph_DirectRouteNoObserverEdge(t *testing.T) {
+	for _, rt := range []int{RouteDirect, RouteTransportDirect} {
+		tx := ngMakeRoutedTx(1, rt, PayloadTXT_MSG, "", []*StoreObs{
+			ngMakeObs("obs00001", `["r1aa"]`, nowStr, ngFloatPtr(-10)),
+		})
+		g := BuildFromStore(ngTestStore(ngDirectNodes, []*StoreTx{tx}))
+		if e := ngEdge(g, "obs00001", "r1aabbcc"); e != nil {
+			t.Errorf("route %d: observer↔remaining-route hop edge built: %+v", rt, e)
+		}
+	}
+}
+
+// ANON_REQ may travel on a direct route; its path[0] is then the next node
+// to forward, not a neighbour of the originator.
+func TestBuildNeighborGraph_DirectRouteNoOriginatorEdge(t *testing.T) {
+	tx := ngMakeRoutedTx(1, RouteDirect, PayloadANON_REQ, ngEphemeralPubKeyJSON("aaaa1111"), []*StoreObs{
+		ngMakeObs("obs00001", `["r1aa"]`, nowStr, ngFloatPtr(-10)),
+	})
+	g := BuildFromStore(ngTestStore(ngDirectNodes, []*StoreTx{tx}))
+	if e := ngEdge(g, "aaaa1111", "r1aabbcc"); e != nil {
+		t.Errorf("direct-route ANON_REQ built originator↔path[0] edge: %+v", e)
+	}
+}
+
+// A zero-hop ADVERT on a direct route (Mesh::sendZeroHop) was heard straight
+// from the advertiser: that edge and its SNR stay.
+func TestBuildNeighborGraph_DirectZeroHopAdvertKeepsSNR(t *testing.T) {
+	tx := ngMakeRoutedTx(1, RouteDirect, PayloadADVERT, ngFromNodeJSON("aaaa1111"), []*StoreObs{
+		ngMakeObs("obs00001", `[]`, nowStr, ngFloatPtr(-7)),
+	})
+	g := BuildFromStore(ngTestStore(ngDirectNodes, []*StoreTx{tx}))
+	e := ngEdge(g, "aaaa1111", "obs00001")
+	if e == nil {
+		t.Fatal("zero-hop direct ADVERT: originator↔observer edge missing")
+	}
+	if e.SNRCount != 1 || e.AvgSNR() != -7 {
+		t.Errorf("zero-hop edge SNR = %v over %d, want -7 over 1", e.AvgSNR(), e.SNRCount)
+	}
+}
+
+// The SNR on an observation was measured by the observer on its reception of
+// the last hop. It belongs to observer↔path[last], never to
+// originator↔path[0], which the observer did not hear.
+func TestBuildNeighborGraph_OriginatorEdgeCarriesNoSNR(t *testing.T) {
+	tx := ngMakeRoutedTx(1, RouteFlood, PayloadADVERT, ngFromNodeJSON("aaaa1111"), []*StoreObs{
+		ngMakeObs("obs00001", `["r1aa","r2bb"]`, nowStr, ngFloatPtr(-4)),
+	})
+	g := BuildFromStore(ngTestStore(ngDirectNodes, []*StoreTx{tx}))
+	orig := ngEdge(g, "aaaa1111", "r1aabbcc")
+	if orig == nil {
+		t.Fatal("originator↔path[0] edge missing")
+	}
+	if orig.SNRCount != 0 {
+		t.Errorf("originator↔path[0] carries %d SNR samples (avg %v), want none", orig.SNRCount, orig.AvgSNR())
+	}
+	last := ngEdge(g, "obs00001", "r2bbccdd")
+	if last == nil {
+		t.Fatal("observer↔path[last] edge missing")
+	}
+	if last.SNRCount != 1 || last.AvgSNR() != -4 {
+		t.Errorf("observer↔path[last] SNR = %v over %d, want -4 over 1", last.AvgSNR(), last.SNRCount)
+	}
+}
+
+// Mesh::sendDirect leaves an empty path after the last forwarder's
+// removeSelfFromPath, so a direct-route ANON_REQ with an empty path was
+// transmitted by that forwarder, not by the originator.
+func TestBuildNeighborGraph_DirectAnonReqEmptyPathNoEdge(t *testing.T) {
+	tx := ngMakeRoutedTx(1, RouteDirect, PayloadANON_REQ, ngEphemeralPubKeyJSON("aaaa1111"), []*StoreObs{
+		ngMakeObs("obs00001", `[]`, nowStr, ngFloatPtr(-7)),
+	})
+	g := BuildFromStore(ngTestStore(ngDirectNodes, []*StoreTx{tx}))
+	if e := ngEdge(g, "aaaa1111", "obs00001"); e != nil {
+		t.Errorf("direct ANON_REQ with an empty path built originator↔observer: %+v", e)
+	}
+}
+
+func TestBuildNeighborGraph_DirectAdvertWithPathNoEdge(t *testing.T) {
+	tx := ngMakeRoutedTx(1, RouteDirect, PayloadADVERT, ngFromNodeJSON("aaaa1111"), []*StoreObs{
+		ngMakeObs("obs00001", `["r1aa"]`, nowStr, ngFloatPtr(-7)),
+	})
+	g := BuildFromStore(ngTestStore(ngDirectNodes, []*StoreTx{tx}))
+	if n := len(g.AllEdges()); n != 0 {
+		t.Errorf("direct ADVERT with a path built %d edges, want 0", n)
+	}
+}
+
+func TestBuildNeighborGraph_TransportFloodBuildsEdges(t *testing.T) {
+	tx := ngMakeRoutedTx(1, RouteTransportFlood, PayloadADVERT, ngFromNodeJSON("aaaa1111"), []*StoreObs{
+		ngMakeObs("obs00001", `["r1aa","r2bb"]`, nowStr, ngFloatPtr(-4)),
+	})
+	g := BuildFromStore(ngTestStore(ngDirectNodes, []*StoreTx{tx}))
+	if ngEdge(g, "aaaa1111", "r1aabbcc") == nil || ngEdge(g, "obs00001", "r2bbccdd") == nil {
+		t.Errorf("transport flood should build originator↔path[0] and observer↔path[last], got %d edges", len(g.AllEdges()))
+	}
+}
+
+// A transmission without a route type proves nothing about adjacency.
+func TestBuildNeighborGraph_UnknownRouteTypeBuildsNoEdges(t *testing.T) {
+	tx := ngMakeTx(1, PayloadADVERT, ngFromNodeJSON("aaaa1111"), []*StoreObs{
+		ngMakeObs("obs00001", `["r1aa"]`, nowStr, ngFloatPtr(-4)),
+	})
+	tx.RouteType = nil
+	g := BuildFromStore(ngTestStore(ngDirectNodes, []*StoreTx{tx}))
+	if n := len(g.AllEdges()); n != 0 {
+		t.Errorf("nil route type built %d edges, want 0", n)
 	}
 }

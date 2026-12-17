@@ -7,6 +7,7 @@
  */
 'use strict';
 const fs = require('fs');
+const { loadApiBase } = require('./api-base-sandbox');
 const path = require('path');
 const vm = require('vm');
 
@@ -34,7 +35,7 @@ function load() {
   const calls = [];
   const nav = { gen: 0 };
   const hop = { loads: 0 };
-  const mkEl = () => ({ style: {}, textContent: '', innerHTML: '',
+  const mkEl = () => ({ style: {}, textContent: '', innerHTML: '', addEventListener() {},
     insertAdjacentText(position, text) { this.textContent += text; },
   });
   const ctx = {
@@ -53,6 +54,7 @@ function load() {
   // The battery card of whatever page is on screen.
   ['batteryStatusBadge', 'batteryEmpty', 'batteryChart'].forEach((id) => { els[id] = mkEl(); });
   vm.createContext(ctx);
+  loadApiBase(ctx);
   vm.runInContext(SRC, ctx);
   // The shared #app container; time-range buttons are wired after a render.
   const buttons = {};
@@ -63,7 +65,7 @@ function load() {
     })),
   };
   const call = (prefix) => calls.filter((c) => c.url.startsWith(prefix));
-  return { page, app, els, nav, hop, buttons, call };
+  return { ctx, page, app, els, nav, hop, buttons, call };
 }
 
 // The real router in public/app.js, so the generation the pages read is the
@@ -92,6 +94,7 @@ function loadRouter() {
   ctx.addEventListener = (t, fn) => { listeners[t] = fn; };
   ctx.dispatchEvent = () => {};
   vm.createContext(ctx);
+  loadApiBase(ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', '..', 'public/roles.js'), 'utf8'), ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', '..', 'public/app.js'), 'utf8'), ctx);
   const go = (hash) => { ctx.location.hash = hash; listeners.hashchange(); };
@@ -99,6 +102,31 @@ function loadRouter() {
 }
 
 (async () => {
+  console.log('Router: a page may show a new address in place (update)');
+  {
+    const r = loadRouter();
+    const log = [];
+    let keep = true;
+    r.ctx.registerPage('account', { init() { log.push('init'); }, destroy() { log.push('destroy'); },
+      update(param) { log.push('update:' + param); return keep; } });
+    r.ctx.registerPage('packets', { init() { log.push('packets'); }, destroy() {} });
+    r.go('#/account');
+    assert(log.join() === 'init', 'arriving from another page inits, without update: ' + log.join());
+    const gen = r.ctx.viewGeneration();
+    log.length = 0;
+    r.go('#/account?tab=nodes');
+    assert(log.join() === 'update:null', 'update true keeps the page mounted: ' + log.join());
+    assert(r.ctx.viewGeneration() === gen, 'an in-place update does not end the view');
+    assert(r.ctx.document.title === 'Account | CoreScope', 'title kept on an in-place update');
+    keep = false;
+    log.length = 0;
+    r.go('#/account/login');
+    assert(log.join() === 'update:login,destroy,init', 'update false falls back to destroy and init: ' + log.join());
+    log.length = 0;
+    r.go('#/packets');
+    assert(log.join() === 'destroy,packets', 'another page never asks update: ' + log.join());
+  }
+
   console.log('Router: current view in the browser title (#2259)');
   {
     const r = loadRouter();
@@ -271,6 +299,70 @@ function loadRouter() {
     assert(!badge.innerHTML.includes('<img'), status + ': voltage never enters HTML');
     assert(badge.textContent === (mv == null ? '' : ' · ' + mv + ' mV'), status + ': voltage is appended as text, including zero');
     assert(badge.style.color === color, status + ': badge uses its theme color');
+  }
+
+  console.log('Node Analytics: Forwarded replaces Relay %, no Peer Interactions');
+  for (const [name, stats, value, perDay] of [
+    ['with a rate', { forwardedCertain: 42, forwardedPerDay: 6 }, '42', ', 6 per day'],
+    ['short window', { forwardedCertain: 3, forwardedPerDay: null }, '3', ''],
+    ['a silent relay', { forwardedCertain: 0, forwardedPerDay: 0 }, '0', ', 0 per day'],
+    ['older server', {}, '—', ''],
+  ]) {
+    const t = load();
+    t.page.init(t.app, PK + '/analytics');
+    const data = analyticsData(7);
+    Object.assign(data.computedStats, stats);
+    data.peerInteractions = [{ peer_key: 'cd'.repeat(32), peer_name: 'Example Peer', messageCount: 3, lastContact: '2024-01-02T03:04:05Z' }];
+    t.call('/nodes/')[0].resolve(data);
+    await flush();
+    const html = t.app.innerHTML;
+    const card = html.match(/<div class="analytics-stat-label">Forwarded<\/div>\s*<div class="analytics-stat-value">([^<]*)<\/div>\s*<div class="analytics-stat-desc">([^<]*)<\/div>/);
+    assert(!!card && card[1] === value, name + ': Forwarded shows the certain count');
+    assert(!!card && card[2] === 'Packets an observer saw this node relay (its hop prefix is unique and at least the pathTrust size), a lower bound' + perDay, name + ': per-day rate only when the window allows it');
+    assert(!html.includes('Relay %'), name + ': Relay % is gone');
+    assert(!html.includes('Peer Interactions') && !html.includes('Example Peer'), name + ': peer interactions are not shown');
+  }
+
+  // Kept from the removed Last Contact column: the shared timestamp markup
+  // (escaping, future warning, Nodes = Packets).
+  console.log('Shared node timestamps (#1154 U10)');
+  for (const [name, lastContact, settings, text, title] of [
+    ['relative UTC', '2024-01-02T03:04:05.123Z', {}, '1h ago', '2024-01-02 03:04:05'],
+    ['absolute UTC', '2024-01-02T03:04:05.123Z', { mode: 'absolute' }, '2024-01-02 03:04:05', '1h ago'],
+    ['milliseconds', '2024-01-02T03:04:05.123Z', { format: 'iso-seconds' }, '1h ago', '2024-01-02 03:04:05.123'],
+    ['custom format escaping', '2024-01-02T03:04:05.123Z', { 'custom-format': 'YYYY-MM-DD <clock> "Z"' },
+      '1h ago', '2024-01-02 &lt;clock&gt; &quot;UTC&quot;'],
+    ['custom absolute escaping', '2024-01-02T03:04:05.123Z', { mode: 'absolute', 'custom-format': 'YYYY-MM-DD <clock> "Z"' },
+      '2024-01-02 &lt;clock&gt; &quot;UTC&quot;', '1h ago'],
+    ['future', '2024-01-02T05:04:05.123Z', {}, '2024-01-02 05:04:05', 'in 1h'],
+    ['null', null, {}, '—', '—'],
+    ['missing', undefined, {}, '—', '—'],
+    ['empty', '', {}, '—', '—'],
+    ['invalid', 'not-a-date', {}, '—', '—'],
+  ]) {
+    const shared = loadRouter().ctx;
+    shared.Date = class extends Date { static now() { return Date.parse('2024-01-02T04:04:05.123Z'); } };
+    shared.SITE_CONFIG = { timestamps: { allowCustomFormat: true } };
+    const prefs = Object.assign({ mode: 'ago', timezone: 'utc', format: 'iso' }, settings);
+    shared.localStorage.getItem = (key) => prefs[key.replace('meshcore-timestamp-', '')] || null;
+    // Load the actual page renderers alongside app.js, including its shared
+    // helpers; no copied timestamp formatting or markup in the test.
+    for (const file of ['payload-labels.js', 'nodes.js', 'packets.js']) {
+      vm.runInContext(fs.readFileSync(path.join(__dirname, '..', '..', 'public', file), 'utf8'), shared);
+    }
+    const contact = shared._nodesRenderNodeTimestampHtml(lastContact);
+    assert(!!contact && contact.includes('title="' + title + '"'), name + ': node timestamp has the expected tooltip');
+    const display = contact && contact.match(/<span class="timestamp-text"[^>]*>([\s\S]*?)<\/span>/);
+    assert(!!display && display[1] === text, name + ': node timestamp has the expected display text');
+    const future = name === 'future';
+    assert(!!contact && contact.includes('class="timestamp-future-icon"') === future,
+      name + ': only future contacts show a clock warning');
+    if (future) {
+      assert(contact.includes('title="Timestamp is in the future — node clock may be skewed"') &&
+        contact.includes('phosphor-sprite.svg#ph-warning'), 'future: clock warning explains the skew');
+    }
+    const packet = shared._packetsTestAPI.renderTimestampCell(lastContact);
+    assert(contact === packet, name + ': Nodes and Packets preserve identical timestamp markup');
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);

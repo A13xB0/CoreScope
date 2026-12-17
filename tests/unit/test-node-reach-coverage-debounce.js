@@ -1,5 +1,6 @@
 'use strict';
 const REPO_ROOT = require('path').resolve(__dirname, '..', '..');
+const { loadApiBase } = require('./api-base-sandbox');
 // Unit test for #6: pan/zoom coverage redraws must be debounced so dragging the
 // map fires at most one /api/...rx-coverage request per settle, not one per
 // moveend. We load node-reach-coverage.js in a vm sandbox with controllable
@@ -26,8 +27,10 @@ function advance(ms) {
 }
 
 let fetchCount = 0;
-function fakeFetch() {
+let lastUrl = '';
+function fakeFetch(url) {
   fetchCount++;
+  lastUrl = url;
   // Chainable stub whose then/catch never invoke callbacks (we only count calls).
   const chain = { then: function () { return chain; }, catch: function () { return chain; } };
   return chain;
@@ -54,12 +57,14 @@ const sandbox = {
   document: { documentElement: {} },
 };
 vm.createContext(sandbox);
+loadApiBase(sandbox);
 // Define debounce IN the context so it uses the controllable timers above.
 vm.runInContext('function debounce(fn, ms){var t; return function(){var a=arguments, c=this; clearTimeout(t); t=setTimeout(function(){fn.apply(c,a);}, ms);};}', sandbox);
 vm.runInContext(code, sandbox);
 
-const handle = sandbox.window.NodeReachCoverage.addLayer(map, 'aabbccddeeff');
+const handle = sandbox.window.NodeReachCoverage.addLayer(map, 'aabbccddeeff', 14);
 assert.strictEqual(fetchCount, 1, 'addLayer should fetch once initially');
+assert.ok(/[?&]days=14(&|$)/.test(lastUrl), 'the overlay covers the window of the page: ' + lastUrl);
 
 // Burst of pan/zoom events.
 const fire = map.handlers['moveend zoomend'];

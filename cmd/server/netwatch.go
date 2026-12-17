@@ -91,7 +91,7 @@ type netWatchService struct {
 
 	mu        sync.RWMutex
 	nodes     map[string]nwNode // lower-case public key
-	obsByIdx  map[int64]string  // observers.rowid -> id
+	obsByIdx  map[int64]string  // observers.idx -> id
 	obsNames  map[string]string // id -> name
 	lastObsID int64
 	evaluated int64 // last hour judged
@@ -180,25 +180,19 @@ func (s *netWatchService) isReady() bool {
 // refreshNames reloads repeater names and positions and the observer table.
 func (s *netWatchService) refreshNames() error {
 	nodes := map[string]nwNode{}
-	rows, err := s.db.conn.Query(`SELECT public_key, COALESCE(name,''), COALESCE(role,''), lat, lon FROM nodes`)
+	nodeRows, err := s.db.servedNodeRows(context.Background())
 	if err != nil {
 		return fmt.Errorf("nodes: %w", err)
 	}
-	for rows.Next() {
-		var pk, name, role string
-		var lat, lon sql.NullFloat64
-		if rows.Scan(&pk, &name, &role, &lat, &lon) != nil {
-			continue
+	for _, r := range nodeRows {
+		n := nwNode{name: r.name, role: r.role}
+		if r.lat.Valid && r.lon.Valid && (r.lat.Float64 != 0 || r.lon.Float64 != 0) {
+			n.lat, n.lon, n.placed = r.lat.Float64, r.lon.Float64, true
 		}
-		n := nwNode{name: name, role: role}
-		if lat.Valid && lon.Valid && (lat.Float64 != 0 || lon.Float64 != 0) {
-			n.lat, n.lon, n.placed = lat.Float64, lon.Float64, true
-		}
-		nodes[strings.ToLower(pk)] = n
+		nodes[strings.ToLower(r.pubKey)] = n
 	}
-	rows.Close()
 	byIdx, names := map[int64]string{}, map[string]string{}
-	orows, err := s.db.conn.Query(`SELECT rowid, id, COALESCE(name,'') FROM observers`)
+	orows, err := s.db.conn.Query(`SELECT idx, id, COALESCE(name,'') FROM observers`)
 	if err != nil {
 		return fmt.Errorf("observers: %w", err)
 	}

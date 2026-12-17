@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Eviction filters byObserver, byPayloadType, byNode, distHops and distPaths
+// Eviction filters byObserver, byPayloadType, byNode and the packets slice
 // in place. The slots past the new length are still part of the backing
 // array, so a pointer left there keeps that transmission or observation (and
 // everything it references) alive.
@@ -45,8 +45,6 @@ func TestEvictStale_DropsEvictedPointersFromFilteredSlices(t *testing.T) {
 		slices.Reverse(list)
 	}
 	slices.Reverse(store.byNode["shared"])
-	slices.Reverse(store.distHops)
-	slices.Reverse(store.distPaths)
 
 	evicted := make(map[int]bool)
 	for _, tx := range store.packets[:4] {
@@ -78,16 +76,6 @@ func TestEvictStale_DropsEvictedPointersFromFilteredSlices(t *testing.T) {
 	for i, tx := range shared[:cap(shared)] {
 		if tx != nil && evicted[tx.ID] {
 			t.Errorf("byNode[shared] slot %d (len %d) still holds evicted tx %d", i, len(shared), tx.ID)
-		}
-	}
-	for i, r := range store.distHops[:cap(store.distHops)] {
-		if r.tx != nil && evicted[r.tx.ID] {
-			t.Errorf("distHops slot %d (len %d) still holds evicted tx %d", i, len(store.distHops), r.tx.ID)
-		}
-	}
-	for i, r := range store.distPaths[:cap(store.distPaths)] {
-		if r.tx != nil && evicted[r.tx.ID] {
-			t.Errorf("distPaths slot %d (len %d) still holds evicted tx %d", i, len(store.distPaths), r.tx.ID)
 		}
 	}
 	for i, tx := range store.packets[:cap(store.packets)] {

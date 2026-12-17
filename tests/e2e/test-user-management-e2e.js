@@ -10,6 +10,7 @@
  *   # config.json for the on-server (in $CFGDIR): port 13582, userManagement {enabled: true,
  *   #   dbPath "users.db", adminEmails ["admin@e2e.test"], publicBaseUrl "http://localhost:13582",
  *   #   mail {provider "fake", fromEmail "noreply@e2e.test"}, channelProposals {enabled: true}, notifications {enabled: true},
+ *   #   repeaterClaimApproval "claimers",
  *   #   observerLogins {enabled: true, hookSecret "e2e-hook-secret-0123", encryptionKey "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
  *   #   broker {host "mqtt.e2e.test"}}}
  *   corescope-server -port 13581 -db "$TMP/off.db" -public public &
@@ -207,8 +208,30 @@ async function until(fn, label) {
     await d2.waitForFunction((pk) => !(localStorage.getItem('meshcore-favorites') || '').includes(pk), SYNC_FAV);
   });
 
+  await step('account tabs: Back and Forward switch tabs in place and keep unsaved input', async () => {
+    await d2.goto(BASE + '/#/account');
+    await d2.waitForSelector('#accTab-profile:not([hidden]) #emailNew');
+    await d2.fill('#emailNew', 'draft@e2e.test');
+    await d2.click('#accTabLink-devices');
+    await d2.waitForSelector('#accTab-devices:not([hidden])');
+    await d2.goBack();
+    await d2.waitForSelector('#accTab-profile:not([hidden])');
+    assert(await d2.evaluate(() => location.hash) === '#/account', 'Back did not restore the address');
+    assert(await d2.inputValue('#emailNew') === 'draft@e2e.test', 'Back reloaded the page and lost the typed address');
+    await d2.goForward();
+    await d2.waitForSelector('#accTab-devices:not([hidden])');
+    assert(await d2.isHidden('#emailNew'), 'Profile still shown after Forward');
+    await d2.goBack();
+    await d2.waitForSelector('#accTab-profile:not([hidden])');
+    await d2.fill('#emailNew', '');
+  });
+
   await step('settings sync: axe on the section and the logout dialog; Remove keeps the channel key', async () => {
+    // Settings sync is on the Data tab: the tab link switches in place.
+    await d2.click('#accTabLink-data');
     await d2.waitForSelector('#syncStatus');
+    assert(await d2.evaluate(() => location.hash) === '#/account?tab=data', 'tab not in the address');
+    assert(await d2.isHidden('#profileForm'), 'Profile still shown beside Data');
     await axeClean(d2, '#syncSection');
     await d2.click('#accountPageLogout');
     await d2.waitForSelector('.cs-dialog');
@@ -266,6 +289,17 @@ async function until(fn, label) {
     assert((await admin.evaluate(() => location.hash)).indexOf('tab=audit') !== -1, 'not on the audit tab');
   });
 
+  await step('admin overview: Send test mail mails the admin and shows the result', async () => {
+    await admin.goto(BASE + '/#/admin');
+    await admin.click('#aoMailTest');
+    await admin.waitForSelector('#aoMailTestResult:has-text("Test mail sent")');
+    const r = await admin.request.get(BASE + '/__e2e/last-mail');
+    assert(r.ok(), 'last-mail HTTP ' + r.status());
+    const m = await r.json();
+    assert(m.to === 'admin@e2e.test', 'test mail went to ' + m.to);
+    assert(/Test mail/.test(m.subject), 'subject ' + m.subject);
+  });
+
   await step('the old #/admin/users link lands on the Users tab with its filter', async () => {
     await admin.goto(BASE + '/#/admin/users?status=disabled');
     await admin.waitForSelector('tr[data-email="user@e2e.test"]');
@@ -317,7 +351,7 @@ async function until(fn, label) {
   });
 
   await step('proposals: My proposals on the account page shows it waiting', async () => {
-    await proposer.goto(BASE + '/#/account');
+    await proposer.goto(BASE + '/#/account?tab=proposals');
     await proposer.waitForSelector('#propList li[data-subject="#e2e-test"]');
     assert((await proposer.textContent('#propList')).indexOf('Waiting for review') !== -1, 'status not shown');
   });
@@ -420,7 +454,7 @@ async function until(fn, label) {
   });
 
   await step('data export: the account page links to the export, which returns the user\'s own data', async () => {
-    await proposer.goto(BASE + '/#/account');
+    await proposer.goto(BASE + '/#/account?tab=data');
     await proposer.waitForSelector('#accountExport');
     assert(await proposer.getAttribute('#accountExport', 'href') === '/api/account/export', 'export link href');
     const r = await proposer.request.get(BASE + '/api/account/export');
@@ -454,7 +488,7 @@ async function until(fn, label) {
     r = await api.post(BASE + '/api/account/companions', { headers: auth, data: { pubkey: pk, challenge, signature, name: 'E2E Car' } });
     assert(r.ok(), 'link HTTP ' + r.status() + ': ' + (await r.text()));
 
-    await driver.goto(BASE + '/#/account');
+    await driver.goto(BASE + '/#/account?tab=devices');
     await driver.reload();
     await driver.waitForSelector('#sessList li[data-kind="device"]');
     assert((await driver.textContent('#sessList')).indexOf('CoreDrive RX – E2E Pixel') !== -1, 'device token not listed as CoreDrive RX');
@@ -625,6 +659,389 @@ async function until(fn, label) {
     await authReady(off);
     await nodePageRendered(off);
     assert((await off.locator('[data-notify-toggle]').count()) === 0, 'toggle shown while the feature is off');
+  });
+
+  let rpk = null;
+  const riSel = '#node-repeater-info';
+  const riText = (pg) => pg.innerText(riSel).then((t) => t.replace(/\s+/g, ' '));
+  async function openRepeater(pg, q) {
+    await pg.goto(BASE + '/#/nodes/' + encodeURIComponent(rpk) + (q || ''));
+    await pg.waitForSelector('#node-repeater-info:not([hidden])');
+  }
+  await step('repeater info: anonymous sees No details yet. and no Edit or Claim button', async () => {
+    const body = await (await off.request.get(BASE + '/api/nodes?role=repeater&limit=1')).json();
+    assert(body.nodes && body.nodes.length, 'no repeater in the fixture');
+    rpk = body.nodes[0].public_key;
+    const anon = await (await browser.newContext()).newPage();
+    anon.setDefaultTimeout(8000);
+    await openRepeater(anon);
+    assert((await riText(anon)).indexOf('No details yet.') !== -1, 'empty text missing: ' + await riText(anon));
+    assert((await anon.locator(riSel + ' button').count()) === 0, 'button shown while logged out');
+    await anon.context().close();
+  });
+
+  const userA = await (await browser.newContext()).newPage();
+  userA.setDefaultTimeout(8000);
+  userA.on('pageerror', (e) => console.error('[pageerror userA]', e.message));
+  const userB = await (await browser.newContext()).newPage();
+  userB.setDefaultTimeout(8000);
+  userB.on('pageerror', (e) => console.error('[pageerror userB]', e.message));
+
+  await step('repeater info: user A saves height, status and notes; the open form survives a re-render; HTML shows as text', async () => {
+    await registerAndActivate(userA, 'ri-a@e2e.test', 'Repeater A');
+    await openRepeater(userA);
+    await userA.click(riSel + ' [data-ri-edit]');
+    await userA.fill(riSel + ' [name="heightM"]', '25');
+    await userA.selectOption(riSel + ' [name="status"]', 'maintenance');
+    await userA.fill(riSel + ' [name="notes"]', '<b>x</b>');
+    // A theme change re-renders the whole node page (theme-refresh); the open
+    // form must come back with what was typed, not fall back to read mode.
+    await userA.evaluate((sel) => {
+      document.querySelector(sel + ' [name="notes"]').dataset.beforeRefresh = '1';
+      window.dispatchEvent(new Event('theme-changed'));
+    }, riSel);
+    await userA.waitForFunction((sel) => {
+      const n = document.querySelector(sel + ' [name="notes"]');
+      return n && !n.dataset.beforeRefresh;
+    }, riSel);
+    const kept = await userA.evaluate((sel) => ['heightM', 'status', 'notes'].map((n) => document.querySelector(sel + ' [name="' + n + '"]').value), riSel);
+    assert(JSON.stringify(kept) === JSON.stringify(['25', 'maintenance', '<b>x</b>']), 'form lost input on re-render: ' + JSON.stringify(kept));
+    await userA.click(riSel + ' [data-ri-save]');
+    await userA.waitForSelector(riSel + ' .repeater-info-list');
+    const t = await riText(userA);
+    assert(t.indexOf('25 m') !== -1, 'height missing: ' + t);
+    assert(t.indexOf('maintenance') !== -1, 'status missing: ' + t);
+    assert(t.indexOf('<b>x</b>') !== -1, 'notes not literal: ' + t);
+    assert(t.indexOf('Last edited by Repeater A') !== -1, 'editor missing: ' + t);
+    assert((await userA.locator(riSel + ' .repeater-info-notes b').count()) === 0, 'notes rendered as markup');
+    const notesBox = await userA.locator(riSel + ' .repeater-info-notes').evaluate(function (n) {
+      var cs = getComputedStyle(n);
+      return { maxHeight: cs.maxHeight, overflowY: cs.overflowY };
+    });
+    assert(notesBox.maxHeight !== 'none' && notesBox.overflowY === 'auto', 'long notes are not capped: ' + JSON.stringify(notesBox));
+  });
+
+
+  async function checkEditorRedraw(routeKey) {
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    const theme = url => url.pathname === '/api/config/theme';
+    await userA.route(theme, async route => {
+      const response = await route.fetch();
+      await held;
+      await route.fulfill({ response });
+    });
+    const notes = userA.locator(riSel + ' [name="notes"]');
+    async function redraw(selector) {
+      const oldNotes = await notes.elementHandle();
+      // More than one refresh can be in flight while the node page loads.
+      await userA.evaluate(() => {
+        window.dispatchEvent(new Event('timestamp-mode-changed'));
+        window.dispatchEvent(new Event('timestamp-mode-changed'));
+      });
+      await userA.waitForFunction(([old, sel]) =>
+        !old.isConnected && document.querySelector(sel) === document.activeElement, [oldNotes, selector]);
+    }
+    try {
+      await userA.goto('about:blank');
+      await userA.goto(BASE + '/#/nodes/' + routeKey, { waitUntil: 'domcontentloaded' });
+      await userA.click(riSel + ' [data-ri-edit]');
+      await notes.fill('field observations');
+      // Select the current DOM field in one browser task. A locator handle can
+      // already be detached by another startup render before its evaluation.
+      const pendingRedraw = await userA.evaluateHandle(sel => {
+        const field = document.querySelector(sel + ' [name="notes"]');
+        field.focus();
+        field.setSelectionRange(6, 18, 'backward');
+        const refreshed = new Promise(resolve => window.addEventListener('theme-refresh', () => resolve(), { once: true }));
+        return { field, refreshed };
+      }, riSel);
+      const response = userA.waitForResponse(r => theme(new URL(r.url())));
+      release();
+      await response;
+      await pendingRedraw.evaluate(state => state.refreshed);
+      await userA.waitForFunction(state => !state.field.isConnected && document.activeElement?.name === 'notes', pendingRedraw);
+      const selection = await userA.evaluate(() => {
+        const n = document.activeElement;
+        return [n.selectionStart, n.selectionEnd, n.selectionDirection];
+      });
+      await userA.keyboard.insertText('report');
+      assert(await notes.inputValue() === 'field report', 'typed text did not replace the selected notes after redraw: ' + JSON.stringify(selection));
+      assert(JSON.stringify(selection) === JSON.stringify([6, 18, 'backward']), 'restored notes selection: ' + JSON.stringify(selection));
+      for (const name of ['heightM', 'status']) {
+        await userA.focus(riSel + ' [name="' + name + '"]');
+        await redraw(riSel + ' [name="' + name + '"]');
+      }
+      await notes.focus();
+      for (const action of ['save', 'cancel']) {
+        await userA.keyboard.press('Tab');
+        await redraw(riSel + ' [data-ri-' + action + ']');
+      }
+      await userA.focus('#accountToggle');
+      await redraw('#accountToggle');
+    } finally {
+      release();
+      await userA.unroute(theme);
+      const cancel = userA.locator(riSel + ' [data-ri-cancel]');
+      if (await cancel.isVisible()) await cancel.click();
+    }
+  }
+  for (const routeKey of [rpk, rpk.slice(0, 8)]) {
+    await step('repeater info: delayed redraw preserves focus (link length ' + routeKey.length + ')',
+      () => checkEditorRedraw(routeKey));
+  }
+
+  for (const status of [200, 500]) {
+    await step('repeater info: late ' + status + ' leaves the current editor and selection alone', async () => {
+      const page = await userA.context().newPage();
+      let release;
+      const hold = new Promise(resolve => { release = resolve; });
+      try {
+        const nodes = (await (await page.request.get(BASE + '/api/nodes?role=repeater&limit=2')).json()).nodes;
+        assert(nodes.length >= 2, 'fixture needs two repeaters');
+        const [first, current] = nodes.map(n => n.public_key);
+        const firstDetail = '/nodes/' + first;
+        await page.route(url => url.pathname === '/api' + firstDetail, async route => {
+          const response = await route.fetch();
+          await hold;
+          await route.fulfill(status === 200 ? { response } : { status, json: { error: 'Unavailable' } });
+        });
+        const requested = page.waitForRequest(req => new URL(req.url()).pathname === '/api' + firstDetail);
+        await page.goto(BASE + '/#/nodes/' + first, { waitUntil: 'domcontentloaded' });
+        await requested;
+        await page.goto(BASE + '/#/nodes/' + current, { waitUntil: 'domcontentloaded' });
+        await nodePageRendered(page);
+        await page.click(riSel + ' [data-ri-edit]');
+        await page.fill(riSel + ' [name="notes"]', 'current note');
+        const title = await page.evaluate(sel => {
+          const n = document.querySelector(sel + ' [name="notes"]');
+          n.focus();
+          n.setSelectionRange(0, 7, 'forward');
+          return document.querySelector('.node-full-title').textContent;
+        }, riSel);
+        // Join the real requests already in flight and let their render continuations run.
+        const settled = page.evaluate(async path => {
+          await Promise.allSettled([api(path, { ttl: CLIENT_TTL.nodeDetail }), api(path + '/health', { ttl: CLIENT_TTL.nodeDetail })]);
+          await new Promise(resolve => requestAnimationFrame(resolve));
+        }, firstDetail);
+        release();
+        await settled;
+        assert(await page.locator('.node-full-title').textContent() === title, 'the earlier node replaced the current title');
+        assert(await page.evaluate(sel => {
+          const n = document.querySelector(sel + ' [name="notes"]');
+          return n && n === document.activeElement && n.value === 'current note' &&
+            n.selectionStart === 0 && n.selectionEnd === 7;
+        }, riSel), 'the earlier node replaced the current editor');
+      } finally { release(); await page.close(); }
+    });
+  }
+
+  await step('repeater info: A claims after the confirm and the button turns into Unclaim', async () => {
+    await userA.click(riSel + ' [data-ri-claim]');
+    await userA.click(riSel + ' [data-ri-confirm]');
+    await userA.waitForSelector(riSel + ' [data-ri-unclaim]');
+    assert((await riText(userA)).indexOf('Maintained by Repeater A') !== -1, 'maintainer missing');
+    assert((await userA.textContent(riSel + ' [data-ri-unclaim]')).trim() === 'Unclaim', 'button text');
+  });
+
+  await step('repeater info: My account, My repeaters lists the claim with its status; axe on the section', async () => {
+    await userA.goto(BASE + '/#/account?section=repeaters');
+    const row = '#myRepList li[data-pubkey="' + rpk + '"]';
+    await userA.waitForSelector(row);
+    const t = (await userA.innerText(row)).replace(/\s+/g, ' ');
+    assert(t.indexOf('status maintenance') !== -1, 'status missing: ' + t);
+    assert((await userA.getAttribute(row + ' a', 'href')) === '#/nodes/' + rpk, 'no node link');
+    assert((await userA.locator(row + ' [data-unclaim]').count()) === 1, 'no Unclaim button');
+    await axeClean(userA, '#myRepList');
+  });
+
+  await step('repeater info: user B sees Claim but no Edit, and a direct PUT is 403', async () => {
+    await registerAndActivate(userB, 'ri-b@e2e.test', 'Repeater B');
+    await openRepeater(userB);
+    await userB.waitForSelector(riSel + ' [data-ri-claim]');
+    assert((await userB.locator(riSel + ' [data-ri-edit]').count()) === 0, 'Edit shown to a non-maintainer');
+    const status = await userB.evaluate((pk) => window.CSAuth.request('PUT', '/api/repeaters/' + pk + '/info',
+      { heightM: 1, gainDbi: 0, status: 'active', power: '', notes: 'b' }).then((r) => r.status), rpk);
+    assert(status === 403, 'PUT by non-maintainer returned ' + status);
+  });
+
+  await step('repeater info: expired Save keeps text for copying but never passes it to another account', async () => {
+    const context = await browser.newContext({ storageState: await userA.context().storageState() });
+    const page = await context.newPage();
+    try {
+      await openRepeater(page);
+      await page.click(riSel + ' [data-ri-edit]');
+      const notes = page.locator(riSel + ' [name="notes"]');
+      await notes.fill('unsaved note');
+      // Expire only Save. An unrelated startup request must not sign the user
+      // out before the click. The actual server still handles the PUT.
+      const path = '/api/repeaters/' + rpk.toLowerCase() + '/info';
+      await page.route(url => url.pathname === path, async route => {
+        if (route.request().method() !== 'PUT') return route.continue();
+        const response = await route.fetch({ headers: { cookie: 'expired=1' } });
+        await route.fulfill({ response });
+      });
+      const [saved] = await Promise.all([
+        page.waitForResponse(r => r.request().method() === 'PUT' && new URL(r.url()).pathname === path),
+        page.click(riSel + ' [data-ri-save]'),
+      ]);
+      assert(saved.status() === 401, 'Save did not reach the expired-session path');
+      await page.waitForFunction(() => !window.CSAuth.user());
+      assert(await notes.isVisible() && await notes.inputValue() === 'unsaved note', 'expired Save lost notes');
+      assert(await notes.isEnabled() && !await notes.isEditable(), 'notes must be read-only and selectable');
+      assert(await page.isDisabled(riSel + ' [data-ri-save]'), 'Save still enabled while signed out');
+      assert(/sign in again/i.test(await riText(page)), 'no recovery message beside the draft');
+
+      await context.clearCookies();
+      await context.addCookies(await userB.context().cookies());
+      await page.evaluate(() => window.CSAuth.refreshMe());
+      await page.waitForSelector(riSel + ' [data-ri-claim]');
+      assert(await notes.count() === 0 && !(await riText(page)).includes('unsaved note'), 'draft leaked to B');
+    } finally { await context.close(); }
+  });
+
+  await step('repeater info: Unclaim on My repeaters asks first, then empties the list', async () => {
+    await userA.goto(BASE + '/#/account?section=repeaters');
+    const btn = '#myRepList [data-unclaim="' + rpk + '"]';
+    await userA.waitForSelector(btn);
+    // Record claim DELETEs instead of waiting a fixed time: the dismissed
+    // confirm must send none, and the claim must still be listed.
+    const deletes = [];
+    const onReq = (req) => { if (req.method() === 'DELETE' && req.url().indexOf('/api/repeaters/' + rpk + '/claim') !== -1) deletes.push(req.url()); };
+    userA.on('request', onReq);
+    userA.once('dialog', (d) => d.dismiss());
+    await userA.click(btn);
+    const listed = await userA.evaluate(() => window.CSAuth.request('GET', '/api/account/repeaters')
+      .then((r) => (r.data && r.data.repeaters || []).map((x) => x.pubkey)));
+    userA.off('request', onReq);
+    assert(deletes.length === 0, 'dismissing the confirm sent ' + deletes.join(', '));
+    assert(listed.indexOf(rpk) !== -1, 'dismissing the confirm still unclaimed');
+    assert((await userA.locator(btn).count()) === 1, 'Unclaim button gone after dismissing');
+    userA.once('dialog', (d) => d.accept());
+    await userA.click(btn);
+    await userA.waitForSelector('#myRepEmpty');
+    assert((await userA.textContent('#myRepMsg')).indexOf('Repeater unclaimed.') !== -1, 'no confirmation message');
+    // Claim again for the steps below.
+    const status = await userA.evaluate((pk) => window.CSAuth.request('POST', '/api/repeaters/' + pk + '/claim').then((r) => r.status), rpk);
+    assert(status === 200, 're-claim returned ' + status);
+  });
+
+  await step('repeater info: the section deep link scrolls the section into view', async () => {
+    const small = await (await userB.context().browser().newContext({ viewport: { width: 1280, height: 400 } })).newPage();
+    small.setDefaultTimeout(8000);
+    await small.goto(BASE + '/#/account/login');
+    await small.waitForSelector('#loginForm');
+    await small.fill('#loginEmail', 'ri-b@e2e.test');
+    await small.fill('#loginPassword', PW);
+    await small.click('#loginForm button[type="submit"]');
+    await small.waitForSelector('#profileForm');
+    const top = () => small.evaluate(() => document.getElementById('node-repeater-info').getBoundingClientRect().top);
+    await openRepeater(small);
+    await small.waitForTimeout(500);
+    const h = await small.evaluate(() => window.innerHeight);
+    const before = await top();
+    assert(before >= h, 'precondition: section already in view without the deep link (top ' + before + ', viewport ' + h + ')');
+    await small.goto(BASE + '/#/');
+    await openRepeater(small, '?section=node-repeater-info');
+    await until(async () => { const t = await top(); return t > -2 && t < h; }, 'deep link scrolls to the repeater info section');
+    // The app may scroll an inner container instead of the window: sum both.
+    assert(await small.evaluate(() => { let n = document.getElementById('node-repeater-info'), y = window.scrollY; while (n) { y += n.scrollTop || 0; n = n.parentElement; } return y; }) > 0, 'nothing scrolled');
+    await small.context().close();
+  });
+
+  await step('repeater info: axe on the section', async () => {
+    await openRepeater(userA);
+    await axeClean(userA, riSel);
+  });
+
+  await step('repeater info: the nodes side pane shows the saved details', async () => {
+    await userA.goto(BASE + '/#/nodes');
+    await userA.waitForSelector('#nodeSearch');
+    await userA.fill('#nodeSearch', rpk.slice(0, 12));
+    const row = 'tr[data-key="' + rpk + '"]';
+    await userA.waitForSelector(row);
+    await userA.click(row);
+    const pane = '#node-repeater-info-pane';
+    await userA.waitForSelector(pane + ':not([hidden]) .repeater-info-list');
+    const t = (await userA.innerText(pane)).replace(/\s+/g, ' ');
+    assert(t.indexOf('25 m') !== -1, 'pane height missing: ' + t);
+  });
+
+  await step('repeater info: retrying a failed pane refresh does not steal focus', async () => {
+    const pane = '#node-repeater-info-pane';
+    const notes = userA.locator(pane + ' [name="notes"]');
+    await userA.click(pane + ' [data-ri-edit]');
+    await notes.fill('preserved note');
+    await userA.route(url => url.pathname === '/api/nodes/' + rpk,
+      route => route.fulfill({ status: 500, json: {} }), { times: 1 });
+    await userA.evaluate(pk => {
+      invalidateApiCache('/nodes/' + pk);
+      window.dispatchEvent(new Event('timestamp-mode-changed'));
+    }, rpk);
+    await userA.waitForSelector('#nodesRight:has-text("Error: API 500")');
+    await userA.evaluate(() => window.dispatchEvent(new Event('timestamp-mode-changed')));
+    await notes.waitFor();
+    assert(await notes.inputValue() === 'preserved note', 'failed refresh lost notes');
+    assert(await userA.evaluate(() => document.activeElement?.name !== 'notes'), 'retry unexpectedly focused notes');
+    await userA.click(pane + ' [data-ri-cancel]');
+    // The pane shares the full node URL. Close it so the next visit navigates.
+    await userA.click('#nodesRight .panel-close-btn');
+  });
+
+  // Claim requests (repeaterClaimApproval "claimers"): A is the claimer here.
+  await step('claim requests: B asks to maintain the claimed repeater and sees it pending', async () => {
+    await openRepeater(userB);
+    await userB.waitForSelector(riSel + ' [data-ri-claim]');
+    assert((await userB.textContent(riSel + ' [data-ri-claim]')).trim() === 'Request to maintain', 'button text');
+    await userB.click(riSel + ' [data-ri-claim]');
+    assert((await riText(userB)).indexOf('for approval') !== -1, 'confirm does not mention approval: ' + await riText(userB));
+    await userB.click(riSel + ' [data-ri-confirm]');
+    await userB.waitForSelector(riSel + ' [data-ri-pending]');
+    assert((await userB.textContent(riSel + ' [data-ri-unclaim]')).trim() === 'Withdraw request', 'no Withdraw button');
+    assert((await userB.locator(riSel + ' [data-ri-edit]').count()) === 0, 'Edit shown to a pending requester');
+    assert((await riText(userB)).indexOf('Repeater B') === -1, 'pending requester listed as a maintainer');
+  });
+
+  await step('claim requests: B\'s My repeaters lists the pending request with Withdraw', async () => {
+    await userB.goto(BASE + '/#/account?section=repeaters');
+    const row = '#myRepList li[data-requested][data-pubkey="' + rpk + '"]';
+    await userB.waitForSelector(row);
+    assert((await userB.locator(row + ' [data-withdraw="' + rpk + '"]').count()) === 1, 'no Withdraw button');
+    await axeClean(userB, '#myRepList');
+  });
+
+  await step('claim requests: A approves on the node page; B can then edit', async () => {
+    await openRepeater(userA);
+    await userA.waitForSelector(riSel + ' [data-ri-approve]');
+    await axeClean(userA, riSel);
+    await userA.click(riSel + ' [data-ri-approve]');
+    await until(async () => (await riText(userA)).indexOf('Request approved.') !== -1, 'approve message');
+    assert((await riText(userA)).indexOf('Repeater B') !== -1, 'B not listed as a maintainer');
+    assert((await userA.locator(riSel + ' [data-ri-approve]').count()) === 0, 'request still listed');
+    await openRepeater(userB);
+    await userB.waitForSelector(riSel + ' [data-ri-edit]');
+    assert((await userB.textContent(riSel + ' [data-ri-unclaim]')).trim() === 'Unclaim', 'B is not a claimer');
+  });
+
+  await step('claim requests: A declines on My repeaters; B cannot ask again for 7 days', async () => {
+    const st = (pg, m) => pg.evaluate(([pk, method]) => window.CSAuth.request(method, '/api/repeaters/' + pk + '/claim').then((r) => r.status), [rpk, m]);
+    assert(await st(userB, 'DELETE') === 200, 'B unclaim');
+    assert(await st(userB, 'POST') === 202, 'B request');
+    await userA.goto(BASE + '/#/account?section=repeaters');
+    const decline = '#myRepList [data-review="decline"][data-pubkey="' + rpk + '"]';
+    await userA.waitForSelector(decline);
+    await userA.click(decline);
+    await until(async () => (await userA.textContent('#myRepMsg')).indexOf('Request declined.') !== -1, 'decline message');
+    assert(await st(userB, 'POST') === 409, 'B asked again right after a decline');
+  });
+
+  await step('repeater info: feature off, no repeater info section on the node page', async () => {
+    await off.goto(BASE_OFF + '/#/nodes/' + encodeURIComponent(rpk));
+    await off.waitForSelector('#nodeNotifySlotFull', { state: 'attached' });
+    await authReady(off);
+    await nodePageRendered(off);
+    const vis = await off.evaluate(() => { const e = document.getElementById('node-repeater-info'); return !!e && !e.hidden && e.offsetParent !== null; });
+    assert(!vis, 'repeater info visible while the feature is off');
   });
 
   await browser.close();

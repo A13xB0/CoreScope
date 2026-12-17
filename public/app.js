@@ -3,15 +3,45 @@
 
 // --- Route/Payload name maps ---
 const ROUTE_TYPES = { 0: 'TRANSPORT_FLOOD', 1: 'FLOOD', 2: 'DIRECT', 3: 'TRANSPORT_DIRECT' };
-const PAYLOAD_TYPES = { 0: 'Request', 1: 'Response', 2: 'Direct Msg', 3: 'ACK', 4: 'Advert', 5: 'Channel Msg', 6: 'Group Data', 7: 'Anon Req', 8: 'Path', 9: 'Trace', 10: 'Multipart', 11: 'Control', 15: 'Raw Custom' };
 const PAYLOAD_COLORS = { 0: 'req', 1: 'response', 2: 'txt-msg', 3: 'ack', 4: 'advert', 5: 'grp-txt', 6: 'grp-data', 7: 'anon-req', 8: 'path', 9: 'trace', 10: 'multipart', 11: 'control', 15: 'raw-custom' };
 
 function routeTypeName(n) { return ROUTE_TYPES[n] || 'UNKNOWN'; }
-function payloadTypeName(n) { return PAYLOAD_TYPES[n] || 'UNKNOWN'; }
+function payloadTypeName(n) { return window.PayloadLabels.api.shortById(n) || 'UNKNOWN'; }
 function payloadTypeColor(n) { return PAYLOAD_COLORS[n] || 'unknown'; }
 function isTransportRoute(rt) { return rt === 0 || rt === 3; }
-/** Byte offset of path_len in raw_hex: 5 for transport routes (4 bytes of next/last hop codes precede it), 1 otherwise. */
+/** Byte offset of path_len in raw_hex: 5 for transport routes (the 4 bytes of transport codes precede it), 1 otherwise. */
 function getPathLenOffset(routeType) { return isTransportRoute(routeType) ? 5 : 1; }
+/**
+ * The server decoder's anomaly for a packet (cmd/server/decoder.go,
+ * DecodedPacket.anomaly, same rule): decoded_json holds only the payload, so
+ * pages that show a stored packet derive it here. A TRACE with a route that is
+ * not sent DIRECT: the firmware handles a TRACE only on a direct route
+ * (Mesh.cpp onRecvPacket).
+ */
+function packetAnomaly(payloadType, routeType, decoded) {
+  if (payloadType === 9 && decoded && decoded.pathData && routeType != null && routeType !== 2 && routeType !== 3) {
+    return 'TRACE packet with non-DIRECT routing (expected DIRECT or TRANSPORT_DIRECT)';
+  }
+  return '';
+}
+/**
+ * A spread between receive times as text. Observation times are whole
+ * seconds, each from its observer's clock or the ingest time
+ * (cmd/ingestor/main.go resolveRxTimeCore), so nothing finer is shown.
+ */
+function formatReceiveSpread(ms) {
+  const s = Math.round(ms / 1000);
+  if (s < 1) return 'same second';
+  if (s < 60) return s + ' s';
+  if (s < 3600) return (s / 60).toFixed(1) + ' min';
+  return (s / 3600).toFixed(1) + ' h';
+}
+
+/** Route type from raw_hex's header byte (firmware Packet.h: bits 0-1), or null without one. */
+function rawHexRouteType(rawHex) {
+  if (typeof rawHex !== 'string' || !/^[0-9a-f]{2}/i.test(rawHex)) return null;
+  return parseInt(rawHex.slice(0, 2), 16) & 0x03;
+}
 /**
  * Path hash size (1-3 bytes) the originator chose, from raw_hex's path byte, or
  * 0 when the packet carries none. Same rule as packetpath.HashSize on the
@@ -26,7 +56,7 @@ function pathHashSize(rawHex) {
   if (typeof rawHex !== 'string' || !/^[0-9a-f]{2}/i.test(rawHex)) return 0;
   const header = parseInt(rawHex.slice(0, 2), 16);
   if (((header >> 2) & 0x0F) === PAYLOAD_TRACE) return 0;
-  const routeType = header & 0x03;
+  const routeType = rawHexRouteType(rawHex);
   const off = getPathLenOffset(routeType) * 2;
   const pathHex = rawHex.slice(off, off + 2);
   if (!/^[0-9a-f]{2}$/i.test(pathHex)) return 0;
@@ -34,6 +64,23 @@ function pathHashSize(rawHex) {
   if ((pathByte & 0x3F) === 0 && (routeType === ROUTE_DIRECT || routeType === ROUTE_TRANSPORT_DIRECT)) return 0;
   const size = (pathByte >> 6) + 1;
   return size > 3 ? 0 : size;
+}
+/**
+ * Frame bytes of a packet for header/path-byte reads: raw_hex, or frame_head
+ * (header, transport codes, path length and path bytes) when the server hid
+ * raw_hex for a located advert (location privacy). '' when neither is a string.
+ */
+function frameHex(p) {
+  if (!p) return '';
+  if (typeof p.raw_hex === 'string' && p.raw_hex) return p.raw_hex;
+  return typeof p.frame_head === 'string' ? p.frame_head : '';
+}
+/** Full frame length in bytes: from raw_hex, else the server's frame_bytes, else 0. */
+function frameSize(p) {
+  if (!p) return 0;
+  if (typeof p.raw_hex === 'string' && p.raw_hex) return Math.floor(p.raw_hex.length / 2);
+  const n = Number(p.frame_bytes);
+  return Number.isInteger(n) && n > 0 ? n : 0;
 }
 function transportBadge(rt) { return isTransportRoute(rt) ? ' <span class="badge badge-transport" title="' + routeTypeName(rt) + '">T</span>' : ''; }
 
@@ -131,11 +178,49 @@ const CLIENT_TTL = {
   nodeAnalytics: 60000, nodeSearch: 10000
 };
 // Fetch server cache config and use as client TTLs (server values are in seconds)
-fetch('/api/config/cache').then(r => r.json()).then(cfg => {
+CSApi.fetch('/api/config/cache').then(r => r.json()).then(cfg => {
   for (const [k, v] of Object.entries(cfg)) {
     if (k in CLIENT_TTL && typeof v === 'number') CLIENT_TTL[k] = v * 1000;
   }
 }).catch(() => {});
+// A packaged UI (a static host, the web container) can fail in two ways the
+// embedded UI never sees, and both would otherwise leave pages silently
+// empty. A blocked CORS request (the server does not list this origin)
+// rejects with a TypeError and no status: that becomes code
+// 'network_or_cors'. A wrong API base answers with a static host's HTML:
+// that becomes code 'not_json'. Each shows one toast a minute at most.
+const _apiProblemShownAt = {};
+function apiProblem(code, message, cause) {
+  const err = new Error(message);
+  err.code = code;
+  if (cause) err.cause = cause;
+  const now = Date.now();
+  if (!_apiProblemShownAt[code] || now - _apiProblemShownAt[code] > 60000) {
+    _apiProblemShownAt[code] = now;
+    if (window.CSAuth && typeof window.CSAuth.notify === 'function') window.CSAuth.notify(message);
+  }
+  return err;
+}
+async function apiFetchOrExplain(path) {
+  try {
+    return await CSApi.fetch('/api' + path);
+  } catch (e) {
+    if (CSApi.crossOrigin && e instanceof TypeError) throw apiProblem('network_or_cors', "Can't reach the CoreScope API", e);
+    throw e;
+  }
+}
+function rejectHtmlResponse(res, path) {
+  const ct = res.headers && typeof res.headers.get === 'function' ? res.headers.get('Content-Type') : null;
+  // Only HTML is refused: an /api answer is never a page, while some JSON
+  // handlers leave Content-Type to Go's sniffing (text/plain).
+  if (ct && /^text\/html/i.test(ct)) {
+    const err = apiProblem('not_json', 'Server returned an unexpected response');
+    err.status = res.status;
+    err.path = path;
+    err.retryAfter = res.headers.get('Retry-After');
+    throw err;
+  }
+}
 async function api(path, { ttl = 0, bust = false } = {}) {
   const t0 = performance.now();
   if (!bust && ttl > 0) {
@@ -153,7 +238,8 @@ async function api(path, { ttl = 0, bust = false } = {}) {
   const promise = (async () => {
     // Issue #1659: 503 with Retry-After indicates server-side warm-up
     // (analytics recomputer first-pass, index build, etc.). Retry with
-    // exponential backoff capped at 30s, up to 6 attempts (~63s total),
+    // exponential backoff capped at 30s: the server's own warm-up answer
+    // (JSON) for up to 10 minutes of waiting, any other 503 up to 6 attempts,
     // so the analytics cards never display the stale post-restart slice.
     //
     // PR #1688 r1 (adv #1 + munger #4): use a single `notified` flag
@@ -167,15 +253,29 @@ async function api(path, { ttl = 0, bust = false } = {}) {
     let attempt = 0;
     let delay = 1000;
     const maxAttempts = 6;
+    // The server's own warm-up 503 (JSON with Retry-After) lasts until its
+    // startup load is done, which can take minutes on a large mesh: retry it
+    // for this much waiting instead of maxAttempts. Any other 503 (a proxy
+    // error page) keeps the attempt cap.
+    const warmupBudgetMs = 10 * 60 * 1000;
+    let waited = 0;
     let notified = false;
     try {
       while (true) {
-        const res = await fetch('/api' + path);
-        if (res.status === 503 && attempt < maxAttempts) {
-          const ra = parseInt(res.headers.get('Retry-After'), 10);
-          const wait = isFinite(ra) && ra > 0 ? ra * 1000 : delay;
+        const res = await apiFetchOrExplain(path);
+        // On a packaged UI, a static host or proxy error page is not a server
+        // warm-up response, even when its status is 503: explain it before
+        // status/retry handling. The embedded UI keeps its old handling: a
+        // proxy's HTML 503 is retried below, and the server's SPA fallback for
+        // an unknown /api path fails to parse.
+        if (!CSApi.embedded) rejectHtmlResponse(res, path);
+        const ra = res.status === 503 ? parseInt(res.headers.get('Retry-After'), 10) : NaN;
+        const serverWarmup = isFinite(ra) && ra > 0 && /json/i.test(res.headers.get('Content-Type') || '');
+        if (res.status === 503 && (serverWarmup ? waited < warmupBudgetMs : attempt < maxAttempts)) {
+          const wait = Math.min(isFinite(ra) && ra > 0 ? ra * 1000 : delay, 30000);
           if (!notified) { _warmupNotify_1659(true); notified = true; }
-          await new Promise(r => setTimeout(r, Math.min(wait, 30000)));
+          await new Promise(r => setTimeout(r, wait));
+          waited += wait;
           delay = Math.min(delay * 2, 30000);
           attempt++;
           continue;
@@ -277,10 +377,8 @@ async function fetchAllNodes(extraQuery = '', { ttl = 0, pageSize = 500, safetyC
     // where nothing is ever filtered; elsewhere one filtered node in page 1
     // stranded every node behind it. `has_more` is computed server-side before
     // those filters run.
-    // An empty page always ends it: there is nothing here, and OFFSET means
-    // nothing behind it either. Checked first so a server reporting has_more
-    // against a concurrently-shrinking table cannot spin us to safetyCap.
-    if (page.length === 0) break;
+    // An empty page is no end either: with an area filter every row of a page
+    // can be dropped. safetyCap bounds the loop.
     if (data && typeof data.has_more === 'boolean') {
       if (!data.has_more) break;
       continue;
@@ -288,6 +386,7 @@ async function fetchAllNodes(extraQuery = '', { ttl = 0, pageSize = 500, safetyC
     // Server predates `has_more`: fall back to a zero-length page, the only
     // remaining end-of-data signal that filtering cannot fake. Costs one extra
     // request per load against an old server; a short page no longer stops us.
+    if (page.length === 0) break;
   }
   // Dedup by public_key: the sort window (last_seen DESC by default) can shift
   // under concurrent ingest, repeating a row across a page boundary. Rows
@@ -546,6 +645,15 @@ function formatTimestampWithTooltip(isoString, mode) {
   return { text, tooltip, isFuture };
 }
 
+function renderTimestampHtml(isoString) {
+  const f = formatTimestampWithTooltip(isoString);
+  const warn = f.isFuture
+    ? ' <span class="timestamp-future-icon" title="Timestamp is in the future — node clock may be skewed"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-warning"/></svg></span>'
+    : '';
+  return `<span class="timestamp-text" title="${escapeHtml(f.tooltip)}">${escapeHtml(f.text)}</span>${warn}`;
+}
+window.renderTimestampHtml = renderTimestampHtml;
+
 // Format a Date for chart axis labels, respecting customizer timestamp settings.
 // shortForm: true = time only (for intra-day), false = date+time (multi-day).
 function formatChartAxisLabel(d, shortForm) {
@@ -577,6 +685,44 @@ function formatChartAxisLabel(d, shortForm) {
   var month = useUtc ? d.getUTCMonth() + 1 : d.getMonth() + 1;
   var day = useUtc ? d.getUTCDate() : d.getDate();
   return pad2(month) + '-' + pad2(day) + ' ' + timeStr;
+}
+
+// Browsers that render without a GPU (no WebGL, or WebGL on a software
+// rasterizer such as SwiftShader or llvmpipe) pay for every backdrop blur on
+// every frame. gl is a WebGL context or null; a context that hides its
+// renderer counts as a GPU, so the default look stays.
+function isSoftwareRenderer(gl) {
+  if (!gl) return true;
+  var ext = gl.getExtension('WEBGL_debug_renderer_info');
+  var renderer = String((ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)) || '');
+  return /swiftshader|llvmpipe|softpipe|basic render driver/i.test(renderer);
+}
+
+// Sets html.cs-software-render when the browser renders in software, so
+// stylesheets can drop costly effects there. Probes WebGL once and frees the
+// probe context. Records the result in html[data-render-probe] ('software' or
+// 'gpu') so tests can wait for the probe. Returns whether the class was set.
+function markSoftwareRendering(doc) {
+  var gl = null;
+  try { gl = doc.createElement('canvas').getContext('webgl'); } catch (e) { gl = null; }
+  var soft = isSoftwareRenderer(gl);
+  if (gl) {
+    var lose = gl.getExtension('WEBGL_lose_context');
+    if (lose) lose.loseContext();
+  }
+  doc.documentElement.classList.toggle('cs-software-render', soft);
+  doc.documentElement.setAttribute('data-render-probe', soft ? 'software' : 'gpu');
+  return soft;
+}
+
+// Runs the probe when the page is idle, but no later than 2 s after load: a
+// busy page (the Live map animating every frame) may never be idle. The probe
+// only picks a cheaper look, so a failure keeps the default look and nothing
+// else.
+function scheduleSoftwareRenderProbe(win, doc) {
+  var run = function () { try { markSoftwareRendering(doc); } catch (e) { /* keep the default look */ } };
+  if (win.requestIdleCallback) win.requestIdleCallback(run, { timeout: 2000 });
+  else setTimeout(run, 200);
 }
 
 function truncate(str, len) {
@@ -874,8 +1020,7 @@ function connectWS() {
   clearTimeout(wsReconnectTimer);
   wsReconnectTimer = null;
   dropWS();
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const sock = new WebSocket(`${proto}//${location.host}`);
+  const sock = new WebSocket(CSApi.wsUrl('/ws'));
   ws = sock;
   // Measured from creation, so a handshake that never completes is caught too.
   wsLastMessageAt = Date.now();
@@ -1143,25 +1288,104 @@ function debouncedOnWS(fn, ms) {
   return handler; // caller stores this to pass to offWS() in destroy
 }
 
+/* Throttled background refresher — for "something changed, re-fetch eventually" triggers
+ * such as ADVERT packets on the WebSocket feed. Each refresh can be large (the Map page
+ * re-fetches every node: ~1 MB on a busy mesh), and adverts arrive every few seconds, so
+ * reacting to each one made a single open tab pull several GB a day.
+ *
+ * Unlike createVisibleThrottle() (which drops calls that come too soon), a request is never
+ * lost: it runs at the end of the interval, or when a hidden tab becomes visible again, so
+ * the last advert of a burst still shows up.
+ *
+ *  - request(): ask for a refresh. Requests are merged; refresh() runs at most once per
+ *    minIntervalMs (counted from the last run, or from creation — the page has just loaded).
+ *  - Hidden tab (document.hidden): nothing is fetched; the request is remembered and
+ *    onVisible() runs it once the tab is shown again (call it from 'visibilitychange').
+ *  - Never overlaps: a request during a running refresh is queued behind it.
+ *  - cancel(): drop any pending request (page destroy).
+ *
+ * opts: minIntervalMs (default 5 min), and for tests: now, isHidden, setTimeout, clearTimeout.
+ */
+function createThrottledRefresher(refresh, opts) {
+  opts = opts || {};
+  const minMs = typeof opts.minIntervalMs === 'number' ? opts.minIntervalMs : 5 * 60 * 1000;
+  const now = opts.now || function () { return Date.now(); };
+  const isHidden = opts.isHidden || function () { return typeof document !== 'undefined' && document.hidden === true; };
+  const setT = opts.setTimeout || setTimeout;
+  const clearT = opts.clearTimeout || clearTimeout;
+  let lastRun = now();
+  let timer = null;
+  let dirty = false;
+  let running = false;
+  let cancelled = false;
+
+  function run() {
+    timer = null;
+    if (cancelled || !dirty) return;
+    if (isHidden()) return;            // stays dirty; onVisible() picks it up
+    dirty = false;
+    running = true;
+    lastRun = now();
+    let p;
+    try { p = Promise.resolve(refresh()); } catch (e) { p = Promise.reject(e); }
+    return p.catch(function (e) { console.warn('[refresh] failed:', e); })
+      .then(function () {
+        running = false;
+        if (dirty && !cancelled) schedule();
+      });
+  }
+
+  function schedule() {
+    if (timer || running || cancelled || isHidden()) return;
+    timer = setT(run, Math.max(0, lastRun + minMs - now()));
+  }
+
+  return {
+    request: function () { if (cancelled) return; dirty = true; schedule(); },
+    onVisible: function () { if (dirty) schedule(); },
+    cancel: function () { cancelled = true; dirty = false; if (timer) clearT(timer); timer = null; },
+  };
+}
+
 // --- Router ---
 const pages = {};
 
 function registerPage(name, mod) { pages[name] = mod; }
 
 // Tools landing page — shows sub-menu with Trace and Path Inspector (spec §2.8, M1 fix).
+function toolsPlannerCardHtml() {
+  return '<a href="#/tools/planner" class="tools-card"><h3><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-map-trifold"/></svg> Repeater Planner</h3><p>Line of sight between points, the best relay for a link, and where new repeaters would best join the backbone.</p></a>';
+}
+let toolsLandingGen = 0;
 registerPage('tools-landing', {
   init: function (container) {
+    var gen = ++toolsLandingGen;
     container.innerHTML =
       '<div class="tools-landing">' +
         '<h2>Tools</h2>' +
         '<div class="tools-menu">' +
           '<a href="#/tools/path-inspector" class="tools-card"><h3><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-magnifying-glass"/></svg> Path Inspector</h3><p>Resolve prefix paths to candidate full-pubkey routes with confidence scoring.</p></a>' +
           '<a href="#/tools/companion-contacts" class="tools-card"><h3><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-user-circle"/></svg> Companion Contacts</h3><p>Add the nodes CoreScope has heard to your MeshCore companion over USB or Bluetooth, or remove an area of its contacts.</p></a>' +
+          (window.MC_PLANNER_CFG ? toolsPlannerCardHtml() : '') +
           '<a href="#/tools/trace/" class="tools-card"><h3><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-broadcast"/></svg> Trace Viewer</h3><p>View detailed packet traces by hash.</p></a>' +
         '</div>' +
       '</div>';
+    // Cold load: /api/config/client may not have answered yet, so the planner
+    // card is added once MeshConfigReady settles (same pattern as planner.js).
+    var ready = window.MeshConfigReady;
+    if (window.MC_PLANNER_CFG === undefined && ready && typeof ready.then === 'function') {
+      var addCard = function () {
+        if (gen !== toolsLandingGen || !window.MC_PLANNER_CFG) return;
+        var menu = container.querySelector && container.querySelector('.tools-menu');
+        if (!menu || menu.querySelector('a[href="#/tools/planner"]')) return;
+        var first = menu.firstElementChild;
+        if (first) first.insertAdjacentHTML('afterend', toolsPlannerCardHtml());
+        else menu.insertAdjacentHTML('beforeend', toolsPlannerCardHtml());
+      };
+      ready.then(addCard, function () {});
+    }
   },
-  destroy: function () {}
+  destroy: function () { toolsLandingGen++; }
 });
 
 let currentPage = null;
@@ -1189,7 +1413,7 @@ function routeTitle(page, param) {
     home: '', packets: 'Packets', nodes: 'Nodes', map: 'Map', live: 'Live',
     channels: 'Channels', observers: 'Observers', analytics: 'Analytics',
     'scope-audit': 'Scope Audit', perf: 'Performance', 'audio-lab': 'Audio Lab',
-    'tools-landing': 'Tools', traces: 'Packet Trace', 'path-inspector': 'Path Inspector',
+    'tools-landing': 'Tools', traces: 'Packet Trace', 'path-inspector': 'Path Inspector', planner: 'Repeater Planner',
     account: 'Account', admin: 'Admin', compare: 'Observer Comparison', 'rx-coverage': 'RX Coverage',
   };
   return Object.prototype.hasOwnProperty.call(names, page) ? names[page] : 'Not Found';
@@ -1221,6 +1445,44 @@ function closeMoreMenu() {
   var btn = document.getElementById('navMoreBtn');
   if (menu) menu.classList.remove('open');
   if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+// #2714: the short node URL of #772 (a pubkey prefix of 8+ hex chars),
+// optionally for a node subpage ("reach", "analytics"). The one place that
+// builds it: the node page and the Reach page both copy this.
+function nodeShortUrl(pubkey, subpage) {
+  return location.origin + '/#/nodes/' + String(pubkey).slice(0, 8) + (subpage ? '/' + subpage : '');
+}
+
+// A short URL for a node subpage, e.g. "48154de9/reach". Those pages call
+// /api/nodes/<key>/<page>, which takes only the full key, so the router
+// resolves the prefix first. A full 64-hex key returns null: no extra call.
+function shortNodeSubroute(routeParam) {
+  var m = /^([0-9a-fA-F]{8,63})\/(analytics|reach)$/.exec(routeParam || '');
+  return m ? { prefix: m[1], page: m[2] } : null;
+}
+
+function shortNodeMessage(text) {
+  document.getElementById('app').innerHTML = '<div style="padding:40px;text-align:center;color:var(--text-muted)">' + escapeHtml(text) + '</div>';
+}
+
+// Resolves sub.prefix through /api/nodes/<prefix> (the #772 prefix
+// fallback), swaps the full key into the address and routes again.
+async function resolveShortNodeSubroute(sub, hash) {
+  var node;
+  try {
+    node = (await api('/nodes/' + encodeURIComponent(sub.prefix))).node;
+  } catch (e) {
+    if (location.hash !== '#/' + hash) return;
+    if (e.status === 409) shortNodeMessage('More than one node starts with ' + sub.prefix + '. Use a longer prefix.');
+    else if (e.status === 404) shortNodeMessage('No node found for ' + sub.prefix + '.');
+    else shortNodeMessage('Could not look up node ' + sub.prefix + ' (' + (e.message || 'error') + '). Reload to try again.');
+    return;
+  }
+  if (location.hash !== '#/' + hash) return;
+  var q = hash.indexOf('?');
+  history.replaceState(null, '', '#/nodes/' + encodeURIComponent(node.public_key) + '/' + sub.page + (q >= 0 ? hash.slice(q) : ''));
+  navigate();
 }
 
 function navigate() {
@@ -1256,6 +1518,19 @@ function navigate() {
     routeParam = decodeURIComponent(route.substring(slashIdx + 1));
   }
 
+  const shortSub = basePage === 'nodes' ? shortNodeSubroute(routeParam) : null;
+  if (shortSub) {
+    // Leave the current page now, as a normal route change does, so it is
+    // not left running behind the lookup or its error message.
+    _viewGeneration++;
+    if (currentPage && pages[currentPage]?.destroy) pages[currentPage].destroy();
+    currentPage = null;
+    document.getElementById('app').classList.remove('app-fixed');
+    shortNodeMessage('Opening node ' + shortSub.prefix + '…');
+    resolveShortNodeSubroute(shortSub, hash);
+    return;
+  }
+
   // Special route: nodes/PUBKEY/analytics → node-analytics page
   if (basePage === 'nodes' && routeParam && routeParam.endsWith('/analytics')) {
     basePage = 'node-analytics';
@@ -1286,6 +1561,9 @@ function navigate() {
       routeParam = null;
     } else if (routeParam?.startsWith('companion-contacts')) {
       basePage = 'companion-contacts';
+    } else if (routeParam === 'planner' || (routeParam && routeParam.startsWith('planner'))) {
+      // Repeater planner (#/tools/planner?mode=...); state lives in the hash query.
+      basePage = 'planner';
       routeParam = null;
     } else if (!routeParam) {
       // Default tools landing shows menu with both entries.
@@ -1299,7 +1577,7 @@ function navigate() {
 
   // Update nav active state
   document.querySelectorAll('.nav-link[data-route]').forEach(el => {
-    el.classList.toggle('active', el.dataset.route === basePage || (el.dataset.route === 'tools' && (basePage === 'traces' || basePage === 'path-inspector' || basePage === 'companion-contacts' || basePage === 'tools-landing')));
+    el.classList.toggle('active', el.dataset.route === basePage || (el.dataset.route === 'tools' && (basePage === 'traces' || basePage === 'path-inspector' || basePage === 'companion-contacts' || basePage === 'planner' || basePage === 'tools-landing')));
   });
   // Update "More" button to show active state if a low-priority page is selected
   var moreBtn = document.getElementById('navMoreBtn');
@@ -1307,6 +1585,15 @@ function navigate() {
     var moreMenu = document.getElementById('navMoreMenu');
     var hasActiveMore = moreMenu && moreMenu.querySelector('.nav-link.active');
     moreBtn.classList.toggle('active', !!hasActiveMore);
+  }
+
+  // A page that can show the new address in place (Back between the tabs
+  // of one page changes only the query) does so in update and returns
+  // true; it stays mounted, with its data and form input, instead of a
+  // destroy and init.
+  if (currentPage === basePage && pages[basePage]?.update && pages[basePage].update(routeParam) === true) {
+    setRouteTitle(basePage, routeParam);
+    return;
   }
 
   _viewGeneration++;
@@ -1352,6 +1639,9 @@ function navigate() {
     }
     // #630-7: SPA focus management — move focus to first heading or main content
     requestAnimationFrame(function() {
+      // A preview may remain open on detail routes. Check now, after any
+      // cross-page hashchange cleanup has closed it, to preserve route focus.
+      if (window.SlideOver && window.SlideOver.isOpen()) return;
       var heading = app.querySelector('h1, h2, h3, [role="heading"]');
       if (heading) { heading.setAttribute('tabindex', '-1'); heading.focus({ preventScroll: true }); }
       else { app.setAttribute('tabindex', '-1'); app.focus({ preventScroll: true }); }
@@ -1851,9 +2141,9 @@ window.addEventListener('DOMContentLoaded', () => {
     searchTimeout = setTimeout(async () => {
       try {
         const [packets, nodes, channels, reported] = await Promise.all([
-          fetch('/api/packets?limit=5&hash=' + encodeURIComponent(q)).then(r => r.json()).catch(() => ({ packets: [] })),
-          fetch('/api/nodes?search=' + encodeURIComponent(q)).then(r => r.json()).catch(() => []),
-          fetch('/api/channels').then(r => r.json()).catch(() => []),
+          CSApi.fetch('/api/packets?limit=5&hash=' + encodeURIComponent(q)).then(r => r.json()).catch(() => ({ packets: [] })),
+          CSApi.fetch('/api/nodes?search=' + encodeURIComponent(q)).then(r => r.json()).catch(() => []),
+          CSApi.fetch('/api/channels').then(r => r.json()).catch(() => []),
           // Repeaters known only from their reported name are not in /api/nodes.
           window.ReportedNodes ? window.ReportedNodes.load() : Promise.resolve({ nodes: [] })
         ]);
@@ -1948,7 +2238,7 @@ window.addEventListener('DOMContentLoaded', () => {
 
   // --- Theme Customization ---
   // Fetch theme config and apply via customizer v2 pipeline
-  fetch('/api/config/theme', { cache: 'no-store' }).then(r => r.json()).then(cfg => {
+  CSApi.fetch('/api/config/theme', { cache: 'no-store' }).then(r => r.json()).then(cfg => {
     // Normalize timestamp defaults
     cfg = cfg || {};
     if (!cfg.timestamps) cfg.timestamps = {};
@@ -1975,6 +2265,10 @@ window.addEventListener('DOMContentLoaded', () => {
   // Navigate immediately — don't gate data-fetching pages on cosmetic theme fetch
   if (!location.hash || location.hash === '#/') location.hash = '#/home';
   else navigate();
+
+  // Cosmetic and last: a WebGL probe of a few ms that picks a cheaper look
+  // on browsers without a GPU (see markSoftwareRendering).
+  scheduleSoftwareRenderProbe(window, document);
 });
 
 /**

@@ -147,6 +147,25 @@ func estimatePosition(pts []rxPoint) (*PositionEstimate, int) {
 	return est, len(spots)
 }
 
+// fuzzEstimate serves, with location privacy on, the estimate of node pk as
+// a position of that node: FuzzEstimate(pk, ·), with the radius grown by the
+// fuzzing radius so the circle still holds the estimate. The result is not
+// rounded again. No-op when fz is nil (privacy off) or there is no estimate.
+// It returns false, est untouched, when the fuzzer refuses pk: the caller
+// must then drop the estimate instead of serving it.
+func fuzzEstimate(fz *locationFuzzer, pk string, est *PositionEstimate) bool {
+	if fz == nil || est == nil {
+		return true
+	}
+	lat, lon, ok := fz.FuzzEstimate(pk, est.Lat, est.Lon)
+	if !ok {
+		return false
+	}
+	est.Lat, est.Lon = lat, lon
+	est.RadiusM += fz.RadiusM()
+	return true
+}
+
 type reportedNodesCache struct {
 	mu   sync.Mutex
 	at   time.Time
@@ -271,6 +290,9 @@ func (s *Server) computeReportedNodes() (*ReportedNodesResponse, error) {
 			n.Receptions = len(rx.points)
 			n.FirstHeard, n.LastHeard = rx.first, rx.last
 			n.Estimate, n.Spots = estimatePosition(rx.points)
+			if !fuzzEstimate(s.cfg.LocationFuzzer(), pk, n.Estimate) {
+				n.Estimate = nil
+			}
 		}
 	}
 	for _, pk := range order {
@@ -290,7 +312,7 @@ type targetReceptions struct {
 //     responder's own identity, or by its 8-byte prefix when no other known
 //     pubkey starts with it (sharedEightBytePrefixes)
 //   - rxlog rows keyed by a 2-3 byte path hash, only when that prefix resolves
-//     uniquely to this target (lookupPrefixes); otherwise another node with
+//     uniquely to this target (heardKeyHits); otherwise another node with
 //     the same hash could be the one heard
 //
 // src='geo' rows are left out: their 1-byte hop was placed geographically,
@@ -316,7 +338,7 @@ func (s *Server) directReceptions(targets []string) (map[string]*targetReception
 	for _, pk := range targets {
 		wanted[pk] = true
 	}
-	for k, h := range s.lookupPrefixes(short) {
+	for k, h := range s.heardKeyHits(short) {
 		if s.visible(h) && wanted[h.pubkey] {
 			keyTarget[k] = h.pubkey
 		}

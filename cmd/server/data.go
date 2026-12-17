@@ -247,28 +247,21 @@ func (d *dataService) run(ctx context.Context) {
 // loadLocator reads node and observer positions.
 func (d *dataService) loadLocator(ctx context.Context) (*origin.Locator, error) {
 	var nodes []origin.Node
-	rows, err := d.db.conn.QueryContext(ctx, `SELECT public_key, COALESCE(name, ''), COALESCE(role, ''), lat, lon FROM nodes`)
+	rowsPos, err := d.db.nodeRowsForAreas(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for rows.Next() {
-		var n origin.Node
-		var role string
-		var lat, lon sql.NullFloat64
-		if err := rows.Scan(&n.PublicKey, &n.Name, &role, &lat, &lon); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		n.Relay = role == "repeater" || role == "room"
-		if lat.Valid && lon.Valid {
-			la, lo := lat.Float64, lon.Float64
+	for _, r := range rowsPos {
+		n := origin.Node{PublicKey: r.pubKey, Name: r.name}
+		n.Relay = r.role == "repeater" || r.role == "room"
+		if r.lat.Valid && r.lon.Valid {
+			la, lo := r.lat.Float64, r.lon.Float64
 			n.Lat, n.Lon = &la, &lo
 		}
 		nodes = append(nodes, n)
 	}
-	rows.Close()
 	var obs []origin.Observer
-	rows, err = d.db.conn.QueryContext(ctx, `SELECT id, COALESCE(iata, '') FROM observers`)
+	rows, err := d.db.conn.QueryContext(ctx, `SELECT id, COALESCE(iata, '') FROM observers`)
 	if err != nil {
 		return nil, err
 	}
@@ -466,7 +459,7 @@ func (d *dataService) readPackets(ctx context.Context, where string, args ...any
 	}
 	observer, join := "o.observer_id", ""
 	if d.db.isV3 {
-		observer, join = "obs.id", " JOIN observers obs ON obs.rowid = o.observer_idx"
+		observer, join = "obs.id", " JOIN observers obs ON obs.idx = o.observer_idx"
 	}
 	resolved := "''"
 	if d.db.hasResolvedPath {

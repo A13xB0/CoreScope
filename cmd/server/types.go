@@ -100,11 +100,31 @@ type StatsResponse struct {
 
 // ─── Scope Stats ───────────────────────────────────────────────────────────────
 
+// ScopeStatsSummary invariants (#2364):
+//
+//	transportTotal = scoped + unscopedTransport           (routes 0, 3)
+//	unscoped       = unscopedTransport + unscopedFlood + unscopedDirect
+//	total          = scoped + unscoped                    (routes 0-3)
+//
+// Unscoped has folded in the non-transport routes since #1838, so it is
+// compared against Total, not TransportTotal. The three Unscoped* fields
+// split it by route so a client can, for example, look at unscoped floods
+// only (DIRECT traffic is not subject to flood-region filtering).
 type ScopeStatsSummary struct {
-	TransportTotal int `json:"transportTotal"`
-	Scoped         int `json:"scoped"`
-	Unscoped       int `json:"unscoped"`
-	UnknownScope   int `json:"unknownScope"`
+	Total             int `json:"total"`
+	TransportTotal    int `json:"transportTotal"`
+	Scoped            int `json:"scoped"`
+	Unscoped          int `json:"unscoped"`
+	UnscopedTransport int `json:"unscopedTransport"`
+	UnscopedFlood     int `json:"unscopedFlood"`
+	UnscopedDirect    int `json:"unscopedDirect"`
+	UnknownScope      int `json:"unknownScope"`
+	// FloodTotal counts the flood routes (TRANSPORT_FLOOD 0, FLOOD 1), the
+	// traffic flood-region filtering applies to; ScopedFlood is the part of
+	// it with a scope. DIRECT (2) carries no transport code; TRANSPORT_DIRECT
+	// (3) can be scoped but is not flooded, so it is in neither field.
+	FloodTotal  int `json:"floodTotal"`
+	ScopedFlood int `json:"scopedFlood"`
 }
 
 type ScopeRegionCount struct {
@@ -266,12 +286,6 @@ type PerfPacketStoreStats struct {
 	LoadCoverageRatio float64 `json:"loadCoverageRatio"`
 }
 
-type WalPages struct {
-	Total        int `json:"total"`
-	Checkpointed int `json:"checkpointed"`
-	Busy         int `json:"busy"`
-}
-
 type SqliteRowCounts struct {
 	Transmissions int `json:"transmissions"`
 	Observations  int `json:"observations"`
@@ -283,7 +297,6 @@ type SqliteStats struct {
 	DbSizeMB   float64          `json:"dbSizeMB"`
 	WalSizeMB  float64          `json:"walSizeMB"`
 	FreelistMB float64          `json:"freelistMB"`
-	WalPages   *WalPages        `json:"walPages"`
 	Rows       *SqliteRowCounts `json:"rows"`
 }
 
@@ -292,11 +305,14 @@ type PerfResponse struct {
 	TotalRequests int64                         `json:"totalRequests"`
 	AvgMs         float64                       `json:"avgMs"`
 	Endpoints     map[string]*EndpointStatsResp `json:"endpoints"`
-	SlowQueries   []SlowQuery                   `json:"slowQueries"`
-	Cache         PerfCacheStats                `json:"cache"`
-	PacketStore   *PerfPacketStoreStats         `json:"packetStore"`
-	Sqlite        *SqliteStats                  `json:"sqlite"`
-	GoRuntime     *GoRuntimeStats               `json:"goRuntime,omitempty"`
+	// SlowQueries is the newest 20 requests over 100ms; SlowQueriesTotal
+	// counts all of them since the last reset.
+	SlowQueries      []SlowQuery           `json:"slowQueries"`
+	SlowQueriesTotal int64                 `json:"slowQueriesTotal"`
+	Cache            PerfCacheStats        `json:"cache"`
+	PacketStore      *PerfPacketStoreStats `json:"packetStore"`
+	Sqlite           *SqliteStats          `json:"sqlite"`
+	GoRuntime        *GoRuntimeStats       `json:"goRuntime,omitempty"`
 	// MemoryBreakdown is populated only for /api/perf?mem=1 (an O(tx+obs)
 	// walk, opt-in so the normal hot endpoint stays cheap). It sizes the
 	// flood-forward multiplication (store memory diagnostics) and where the
@@ -360,6 +376,9 @@ type TransmissionResp struct {
 	Direction        interface{}       `json:"direction"`
 	Score            interface{}       `json:"score,omitempty"`
 	Observations     []ObservationResp `json:"observations,omitempty"`
+	LocationHidden   bool              `json:"location_hidden,omitempty"` // located advert, served redacted
+	FrameBytes       int               `json:"frame_bytes,omitempty"`     // hidden packet: frame length
+	FrameHead        string            `json:"frame_head,omitempty"`      // hidden packet: header and path bytes, hex
 }
 
 type ObservationResp struct {
@@ -369,6 +388,7 @@ type ObservationResp struct {
 	ObserverID     interface{} `json:"observer_id"`
 	ObserverName   interface{} `json:"observer_name"`
 	ObserverIATA   interface{} `json:"observer_iata"`
+	Radio          *string     `json:"radio"`
 	SNR            interface{} `json:"snr"`
 	RSSI           interface{} `json:"rssi"`
 	PathJSON       interface{} `json:"path_json"`
@@ -376,6 +396,9 @@ type ObservationResp struct {
 	Direction      interface{} `json:"direction,omitempty"`
 	RawHex         interface{} `json:"raw_hex,omitempty"`
 	Timestamp      interface{} `json:"timestamp"`
+	LocationHidden bool        `json:"location_hidden,omitempty"` // located advert, served redacted
+	FrameBytes     int         `json:"frame_bytes,omitempty"`     // hidden packet: frame length
+	FrameHead      string      `json:"frame_head,omitempty"`      // hidden packet: header and path bytes, hex
 }
 
 type GroupedPacketResp struct {
@@ -547,6 +570,20 @@ type SnrTrendEntry struct {
 	ObserverName interface{} `json:"observer_name"`
 }
 
+// HeardByObserver is one fixed observer that heard the node directly in the
+// analytics window. SNR fields are nil when no reception carried an SNR;
+// the two change medians are nil unless the change column applies.
+type HeardByObserver struct {
+	ObserverID       string   `json:"observer_id"`
+	ObserverName     string   `json:"observer_name"`
+	Count            int      `json:"count"`
+	MedianSNR        *float64 `json:"medianSnr"`
+	P10SNR           *float64 `json:"p10Snr"`
+	P90SNR           *float64 `json:"p90Snr"`
+	RecentMedianSNR  *float64 `json:"recentMedianSnr"`
+	EarlierMedianSNR *float64 `json:"earlierMedianSnr"`
+}
+
 type PayloadTypeCount struct {
 	PayloadType int `json:"payload_type"`
 	Count       int `json:"count"`
@@ -580,10 +617,15 @@ type ComputedNodeStats struct {
 	SnrMean             float64     `json:"snrMean"`
 	SnrStdDev           float64     `json:"snrStdDev"`
 	RelayPct            float64     `json:"relayPct"`
-	TotalPackets        int         `json:"totalPackets"`
-	UniqueObservers     int         `json:"uniqueObservers"`
-	UniquePeers         int         `json:"uniquePeers"`
-	AvgPacketsPerDay    *float64    `json:"avgPacketsPerDay"`
+	// ForwardedCertain counts the packets an observer saw this node relay
+	// (its hop prefix in an observed path is unique, at the pathTrust size or
+	// more), a lower bound; ForwardedPerDay is null under minCoveredHours.
+	ForwardedCertain int      `json:"forwardedCertain"`
+	ForwardedPerDay  *float64 `json:"forwardedPerDay"`
+	TotalPackets     int      `json:"totalPackets"`
+	UniqueObservers  int      `json:"uniqueObservers"`
+	UniquePeers      int      `json:"uniquePeers"`
+	AvgPacketsPerDay *float64 `json:"avgPacketsPerDay"`
 }
 
 type NodeAnalyticsResponse struct {
@@ -591,6 +633,7 @@ type NodeAnalyticsResponse struct {
 	TimeRange           TimeRangeResp           `json:"timeRange"`
 	ActivityTimeline    []TimeBucket            `json:"activityTimeline"`
 	SnrTrend            []SnrTrendEntry         `json:"snrTrend"`
+	HeardBy             []HeardByObserver       `json:"heardBy"`
 	PacketTypeBreakdown []PayloadTypeCount      `json:"packetTypeBreakdown"`
 	ObserverCoverage    []NodeObserverStatsResp `json:"observerCoverage"`
 	HopDistribution     []HopDistEntry          `json:"hopDistribution"`
@@ -598,6 +641,8 @@ type NodeAnalyticsResponse struct {
 	UptimeHeatmap       []HeatmapCell           `json:"uptimeHeatmap"`
 	ComputedStats       ComputedNodeStats       `json:"computedStats"`
 	ClockSkew           *NodeClockSkew          `json:"clockSkew,omitempty"`
+	// MobileReceptions is set only when clientRxCoverage is enabled.
+	MobileReceptions *MobileReceptionsSummary `json:"mobileReceptions,omitempty"`
 }
 
 // NodeHopPacket is one flood packet this node forwarded, with the hop count
@@ -691,12 +736,6 @@ type TopPair struct {
 	PubkeyB interface{} `json:"pubkeyB"`
 }
 
-type HopsVsSnr struct {
-	Hops   int     `json:"hops"`
-	Count  int     `json:"count"`
-	AvgSnr float64 `json:"avgSnr"`
-}
-
 type ObserverRef struct {
 	ID   string      `json:"id"`
 	Name interface{} `json:"name"`
@@ -751,7 +790,6 @@ type TopologyResponse struct {
 	HopDistribution  []TopologyHopDist         `json:"hopDistribution"`
 	TopRepeaters     []TopRepeater             `json:"topRepeaters"`
 	TopPairs         []TopPair                 `json:"topPairs"`
-	HopsVsSnr        []HopsVsSnr               `json:"hopsVsSnr"`
 	Observers        []ObserverRef             `json:"observers"`
 	PerObserverReach map[string]*ObserverReach `json:"perObserverReach"`
 	MultiObsNodes    []MultiObsNode            `json:"multiObsNodes"`
@@ -792,24 +830,23 @@ type ChannelAnalyticsResponse struct {
 // ─── Analytics — Distance ──────────────────────────────────────────────────────
 
 type DistanceSummary struct {
-	TotalHops  int     `json:"totalHops"`
-	TotalPaths int     `json:"totalPaths"`
-	AvgDist    float64 `json:"avgDist"`
-	MaxDist    float64 `json:"maxDist"`
+	TotalHops      int     `json:"totalHops"`
+	TotalPaths     int     `json:"totalPaths"`
+	UncertainPaths int     `json:"uncertainPaths"`
+	AvgDist        float64 `json:"avgDist"`
+	MaxDist        float64 `json:"maxDist"`
 }
 
 type DistanceHop struct {
-	FromName  string      `json:"fromName"`
-	FromPk    string      `json:"fromPk"`
-	ToName    string      `json:"toName"`
-	ToPk      string      `json:"toPk"`
-	Dist      float64     `json:"dist"`
-	Type      string      `json:"type"`
-	BestSnr   interface{} `json:"bestSnr"`
-	MedianSnr interface{} `json:"medianSnr"`
-	ObsCount  int         `json:"obsCount"`
-	Hash      string      `json:"hash"`
-	Timestamp string      `json:"timestamp"`
+	FromName  string  `json:"fromName"`
+	FromPk    string  `json:"fromPk"`
+	ToName    string  `json:"toName"`
+	ToPk      string  `json:"toPk"`
+	Dist      float64 `json:"dist"`
+	Type      string  `json:"type"`
+	ObsCount  int     `json:"obsCount"`
+	Hash      string  `json:"hash"`
+	Timestamp string  `json:"timestamp"`
 }
 
 type DistancePathHop struct {
@@ -895,8 +932,9 @@ type SubpathResp struct {
 }
 
 type SubpathsResponse struct {
-	Subpaths   []SubpathResp `json:"subpaths"`
-	TotalPaths int           `json:"totalPaths"`
+	Subpaths       []SubpathResp `json:"subpaths"`
+	TotalPaths     int           `json:"totalPaths"`
+	UncertainPaths int           `json:"uncertainPaths"`
 }
 
 type SubpathNode struct {
@@ -998,7 +1036,7 @@ type ObserverResp struct {
 	// chip and banner clear automatically.
 	ClockNaive        bool        `json:"clock_naive"`
 	ClockSkewSeconds  interface{} `json:"clock_skew_seconds"`
-	ClockSkewCount24h int         `json:"clock_skew_count_24h"`
+	ClockSkewCount24h int         `json:"clock_skew_count_24h"` // events on the UTC day of clock_last_naive_at
 	ClockLastNaiveAt  interface{} `json:"clock_last_naive_at"`
 	// Issue #1290: firmware 1.16 `repeat` flag — true=repeater,
 	// false=listener-only, nil=unknown (legacy observer never sent the
@@ -1026,12 +1064,22 @@ type SnrDistributionEntry struct {
 	Count int    `json:"count"`
 }
 
+// ObserverDirectionCounts counts retained reports, including distinct paths
+// for the same transmission. Missing and unrecognized directions stay unknown.
+type ObserverDirectionCounts struct {
+	RX      int `json:"rx"`
+	TX      int `json:"tx"`
+	Unknown int `json:"unknown"`
+}
+
 type ObserverAnalyticsResponse struct {
 	Timeline        []TimeBucket             `json:"timeline"`
 	PacketTypes     map[string]int           `json:"packetTypes"`
 	NodesTimeline   []TimeBucket             `json:"nodesTimeline"`
 	SnrDistribution []SnrDistributionEntry   `json:"snrDistribution"`
 	RecentPackets   []map[string]interface{} `json:"recentPackets"`
+
+	ReportsByDirection ObserverDirectionCounts `json:"reportsByDirection"`
 }
 
 // ─── Traces ────────────────────────────────────────────────────────────────────
@@ -1052,21 +1100,20 @@ type TraceResponse struct {
 // ─── Resolve Hops ──────────────────────────────────────────────────────────────
 
 type HopCandidate struct {
-	Name          interface{} `json:"name"`
-	Pubkey        string      `json:"pubkey"`
-	Lat           interface{} `json:"lat"`
-	Lon           interface{} `json:"lon"`
-	AffinityScore *float64    `json:"affinityScore"`
+	Name   string   `json:"name"`
+	Pubkey string   `json:"pubkey"`
+	Lat    *float64 `json:"lat"`
+	Lon    *float64 `json:"lon"`
 }
 
+// HopResolution names the node of a hop when it is certain (Name and Pubkey
+// set, Confidence unique_prefix) and lists the relays that share its prefix.
 type HopResolution struct {
-	Name          interface{}    `json:"name"`
-	Pubkey        interface{}    `json:"pubkey,omitempty"`
-	Ambiguous     *bool          `json:"ambiguous,omitempty"`
-	Candidates    []HopCandidate `json:"candidates"`
-	Conflicts     []interface{}  `json:"conflicts"`
-	BestCandidate *string        `json:"bestCandidate,omitempty"`
-	Confidence    string         `json:"confidence,omitempty"`
+	Name       *string        `json:"name"`
+	Pubkey     string         `json:"pubkey,omitempty"`
+	Ambiguous  bool           `json:"ambiguous,omitempty"`
+	Candidates []HopCandidate `json:"candidates"`
+	Confidence string         `json:"confidence"` // unique_prefix, ambiguous or no_match
 }
 
 type ResolveHopsResponse struct {
@@ -1118,23 +1165,43 @@ type ClientConfigResponse struct {
 	// Present (true) only when clientRxCoverage.requireLinkedCompanion is set
 	// and user management is on: CoreDrive RX then holds its queue until
 	// its companion is linked.
-	ClientRxRequireLinkedCompanion bool             `json:"clientRxRequireLinkedCompanion,omitempty"`
-	PathTrust                      *PathTrustConfig `json:"pathTrust,omitempty"`
+	ClientRxRequireLinkedCompanion bool `json:"clientRxRequireLinkedCompanion,omitempty"`
+	// Present only when clientRxCoverage is on and clientRxCoverage.appUrl
+	// is a valid https URL: the coverage page shows it as a QR code.
+	ClientRxAppURL string           `json:"clientRxAppUrl,omitempty"`
+	PathTrust      *PathTrustConfig `json:"pathTrust,omitempty"`
+	// packetStore.retentionHours: how far back any packet statistic can go.
+	// Absent when the server keeps everything.
+	PacketRetentionHours float64 `json:"packetRetentionHours,omitempty"`
 	// Present only when user management is on, so the payload is unchanged
 	// for every instance that leaves it off.
 	UserManagement *ClientUserManagement `json:"userManagement,omitempty"`
+	// Present only when los.enabled: the map route view's line-of-sight
+	// defaults (los_config.go).
+	LOS *LOSClientConfig `json:"los,omitempty"`
+	// Present only when planner.enabled (planner_config.go).
+	Planner *PlannerClientConfig `json:"planner,omitempty"`
+	// Present only when locationPrivacy is on: served positions are
+	// approximate, within radiusM (location_privacy.go).
+	LocationPrivacy *ClientLocationPrivacy `json:"locationPrivacy,omitempty"`
+	// Present only when ducting.enabled (ducting_config.go).
+	Ducting *DuctingClientConfig `json:"ducting,omitempty"`
 }
 
 // ClientUserManagement tells the frontend that accounts exist, and whether
 // channel proposals and node notifications are on. CompanionLinking says the
 // device-token and companion routes exist: CoreDrive RX shows its login only
 // then, because an older CoreScope answers those paths with the SPA page.
+// RepeaterTokens says device tokens may ask for the repeater scopes and that
+// repeater edits take a baseRevision; a client offers native claims and
+// edits only then.
 type ClientUserManagement struct {
 	Enabled          bool `json:"enabled"`
 	ChannelProposals bool `json:"channelProposals,omitempty"`
 	Notifications    bool `json:"notifications,omitempty"`
 	CompanionLinking bool `json:"companionLinking,omitempty"`
 	ObserverLogins   bool `json:"observerLogins,omitempty"`
+	RepeaterTokens   bool `json:"repeaterTokens,omitempty"`
 }
 
 // CustomizerClientConfig is the operator-side customizer-modal knobs that

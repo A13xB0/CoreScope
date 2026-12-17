@@ -1,6 +1,74 @@
 # Changelog
 
-## [Unreleased]
+## [3.21.0] - 2026-12-13
+
+See [docs/release-notes/v3.21.0.md](docs/release-notes/v3.21.0.md) for the full notes. 71 commits since v3.20.1: 65 fix, 1 feat, 1 perf, 1 docs, 1 test, 2 untyped.
+
+### Highlights
+- **A 1-byte hop no longer names a node by default** (#2601) - `pathTrust.minHashBytesForMapping` defaults to 2; set it to 1 in both the server and the ingestor config to keep the old behaviour. **Relay counts and neighbours drop on a mesh with many 1-byte hashes.**
+- **Every page names a relay only when its hop prefix can be no other node** (#2585 to #2596, #2599) - guesses are gone from Topology, Route Patterns, Distance, relay counts, neighbours and coverage.
+- **One-time ingestor migration** restores First Seen and advert count of nodes that returned from `inactive_nodes` (#2647).
+- **The Uncertain status is gone** (#2593), and **Relay Airtime Share uses the radio setting observers report** unless `analytics.loraPreset` sets it (#2672).
+- **API:** scope audit `no-flood` is now `empty` (#2702); `/api/perf` drops `walPages` (#2667); `/api/resolve-hops` drops its guess fields (#2596). See the notes for the full list.
+- **Page audit:** packet detail, observers, channels and analytics labels, windows and units say what the number covers (#2600, #2602, #2631 to #2673, #2703 to #2705). Pushover title (#2576), calmer Live page (#2536).
+
+## [3.20.1] - 2026-12-09
+
+See [docs/release-notes/v3.20.1.md](docs/release-notes/v3.20.1.md) for the full notes. 6 commits since v3.20.0: 5 fix, 1 docs. Security release.
+
+### Highlights
+- **One unauthenticated request with a negative `offset` could freeze the server until a restart** (v3.15.0 to v3.20.0) - fixed; reported privately by inwmesh-dev. **Upgrade every public instance.**
+- **A panic can no longer leave the packet-store lock held** - 29 request regions release it by `defer`, and five background recomputers log the panics they recover.
+
+## [3.20.0] - 2026-12-08
+
+See [docs/release-notes/v3.20.0.md](docs/release-notes/v3.20.0.md) for the full notes. 72 commits since v3.19.0: 38 fix, 16 feat, 6 perf, 6 docs, 4 test, 1 ci, 1 refactor.
+
+### Highlights
+- **The ingestor rebuilds the observation dedup index before it ingests** (#2551) - measured 6 min 44 s on 6.4M observations and 19 min 01 s on 19.9M; no ingest meanwhile. A rollback needs a pre-upgrade copy of the analyzer database. **Plan a quiet hour on a large database.**
+- **`users.db` migrates from schema v10 to v14 with user accounts on** (#2447, #2455, #2568, #2570) - a v3.19.x binary refuses it afterwards, so keep the pre-upgrade copy for a rollback.
+- **`packetStore.maxMemoryMB` keeps the newest packets and sizes its window by their observations** (#2523, #2558, #2545) - a capped store can hold fewer packets on a mesh with many observers.
+- **Broken frames, TX reports and undecryptable channel packets no longer count as evidence** (#2538, #2491, #2486, #2497, #2397) - some counts and Last Heard change.
+- **Mobile push and Pushover alerts** (#2447, #2455, #2528), **approval for additional repeater claimers** (#2568, #2570), **tropospheric ducting overlay** (#2436), **observer comparison** (#2492), **Neighbor Rank** (#2457), **catalogue keys** (#2366). All opt-in.
+
+## [3.19.0] - 2026-11-24
+
+See [docs/release-notes/v3.19.0.md](docs/release-notes/v3.19.0.md) for the full notes. 32 commits since v3.18.0: 14 fix, 8 feat, 5 test, 2 ci, 2 docs, 1 refactor.
+
+### Highlights
+- **The ingestor rebuilds the analyzer `observers` table once** (#2407, #2445) - an explicit `idx` primary key; local indexes, triggers and views are kept. It refuses, and ingestor and server stop, on a column CoreScope did not create or a NULL `id`; v3.18.0 still starts then. **Check before upgrading if you changed `observers` by hand.**
+- **The content-hash migration from #787 now runs, in the ingestor** (#2409) - only changes old installs with data from before April 18; restart the server if its log line asks.
+- **`users.db` migrates to schema v10 with user accounts on** (#2429) - a v3.18.x binary refuses it afterwards, so keep the pre-upgrade copy for a rollback.
+- **SNR per node from direct receptions only** (#2451, #2452, #2453, #2454) - Avg SNR, signal grade and "Heard By, direct" change; nodes nobody heard directly show no SNR. `topHops[].bestSnr`, `topHops[].medianSnr` and `hopsVsSnr` are removed from the API.
+- **Planner Coverage tab** (#2406), **more map providers and your own tile servers** (#2434), **plain SMTP for account mail plus a test mail** (#2466), **repeater claims from mobile apps** (#2429, #2430). All opt-in.
+- **Rows lost at startup** (#2408) and **ingest stopping after a broker restart** (#2413) are fixed.
+
+## [3.18.0] - 2026-11-17
+
+See [docs/release-notes/v3.18.0.md](docs/release-notes/v3.18.0.md) for the full notes. 11 commits since v3.17.0: 5 fix, 3 feat, 1 test, 1 refactor, 1 docs.
+
+### Highlights
+- **`users.db` migrates to schema v9 with user accounts on** (#2415) - a v3.17.x binary refuses it afterwards, so keep the pre-upgrade copy for a rollback.
+- **The UI's live feed connects to `/ws` instead of `/`** (#2383) - a reverse proxy that forwards WebSocket upgrades only on `/` must forward `/ws` too.
+- **Radio line of sight on packet routes and a repeater planner** (#2391) - SRTM terrain, in memory only. Opt-in (`los`, `planner`).
+- **Repeater info and claims** (#2415, #2416, #2417) - height, gain, power, status and notes per repeater, edited by registered users. Needs user accounts.
+- **Three ways to deploy the UI** (#2383) - all-in-one as today, a separate web container, or a static host against a server on another origin.
+- **Memory after eviction** (#2327) and **map tile overrides on every page** (#2386).
+
+No manual migration step.
+
+## [3.17.0] - 2026-11-11
+
+See [docs/release-notes/v3.17.0.md](docs/release-notes/v3.17.0.md) for the full notes. 24 commits since v3.16.0: 11 fix, 5 docs, 4 feat, 2 test, 1 ui, 1 chore.
+
+### Highlights
+- **Neighbour reports hide blacklisted and hidden nodes** (#2357) - the only change visible without configuring anything; reported totals and stored reports are unchanged.
+- **Map markers after a saved position past 180 degrees** (#2378) and **native arm64 image builds** (#2359) - fixes for problems operators reported on v3.16.0.
+- **A UI on another origin** (#2362) - `corsAllowedOrigins` wildcards for preview deployments, case-insensitive matching, exposed `Retry-After` and `X-CoreScope-Load-Status`. Opt-in.
+- **Map**: historical foreign-advert flag (#2371) and deep links to a chosen path view (#2376); node pages link to the map and packets (#2295).
+- **CoreDrive RX QR code on the Coverage page** (#2389) with `clientRxCoverage.appUrl`. Opt-in.
+
+No manual migration step.
 
 ## [3.16.0] - 2026-10-29
 

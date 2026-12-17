@@ -53,8 +53,6 @@ func TestEvictStale_ShrinksMostlyEmptyIndexLists(t *testing.T) {
 	}
 	check("byNode[shared]", len(store.byNode["shared"]), cap(store.byNode["shared"]))
 	check("byPathHop[aa]", len(store.byPathHop["aa"]), cap(store.byPathHop["aa"]))
-	check("distHops", len(store.distHops), cap(store.distHops))
-	check("distPaths", len(store.distPaths), cap(store.distPaths))
 	check("packets", len(store.packets), cap(store.packets))
 	if len(store.packets) != kept {
 		t.Errorf("packets len %d, want %d", len(store.packets), kept)

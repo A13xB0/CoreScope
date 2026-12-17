@@ -1,5 +1,5 @@
 /**
- * E2E: the Map view must paginate /api/nodes past the server's per-request cap.
+ * E2E: the Map and Nodes views must paginate /api/nodes past the server's per-request cap.
  *
  * Bug (this PR): map.js issued a single `/api/nodes?limit=10000` fetch. The
  * server clamps ?limit to listLimits.nodesMax (default 2000; originally 500 in
@@ -29,6 +29,7 @@ const PAGE_CAP = 500;          // client page size; a node sits past it on page 
 const FILTERED_INDEX = 450;    // a page-1 row the server drops AFTER the SQL LIMIT
 const PAGE2_KEY = 'page2deadbeef00000000000000000000000000000000000000000000000beef02';
 const PAGE2_NAME = 'PAGE2 RP';
+const DEFAULT_MAP_VIEW = { lat: 40, lng: 10, zoom: 9 }; // distinct from the saved center
 
 let passed = 0, failed = 0;
 async function step(name, fn) {
@@ -61,6 +62,133 @@ function buildFixture() {
     hash_size: 2,
   });
   return nodes;
+}
+
+// #2689: one claim on page two, one hidden by the tab, one omitted by the server.
+async function checkFilteredClaims(browser) {
+  const page = await browser.newPage();
+  const [favorite, hidden, claimed, omitted] = ['aa', 'bb', 'cc', 'dd'].map((prefix, i) => ({
+    public_key: prefix.repeat(32), name: 'Node ' + i, role: i === 1 ? 'room' : 'repeater',
+    last_seen: new Date(Date.now() - i * 1000).toISOString(), advert_count: 1,
+  }));
+  const offsets = [], details = [];
+  await page.route('**/api/**', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/nodes') {
+      const offset = Number(url.searchParams.get('offset'));
+      offsets.push(offset);
+      return route.fulfill({ json: {
+        nodes: offset === 0 ? [favorite, hidden] : [claimed], has_more: offset === 0,
+        total: 3, counts: { repeaters: 2, rooms: 1 },
+      } });
+    }
+    const node = [favorite, hidden, claimed, omitted].find(n => url.pathname === '/api/nodes/' + n.public_key);
+    if (node) {
+      details.push(node.public_key);
+      return route.fulfill({ json: { node, recentAdverts: [] } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(BASE + '/#/tools', { waitUntil: 'domcontentloaded' });
+    await page.evaluate(({ favorite, claims }) => {
+      localStorage.setItem('meshcore-favorites', JSON.stringify([favorite]));
+      localStorage.setItem('meshcore-my-nodes', JSON.stringify(claims));
+      // Count at api() entry too, so cache hits cannot hide a per-claim call.
+      const read = window.api;
+      window.__listDetailCalls = 0;
+      window.api = (path, options) => {
+        if (/^\/nodes\/[a-f0-9]{64}/i.test(path)) window.__listDetailCalls++;
+        return read(path, options);
+      };
+      location.hash = '#/nodes?tab=repeater';
+    }, { favorite: favorite.public_key, claims: [claimed, hidden, omitted].map(n => ({ pubkey: n.public_key })) });
+    await page.waitForSelector('#nodesLeft[data-loaded="true"]');
+    const rows = page.locator('#nodesBody tr[data-key]');
+    const keys = await rows.evaluateAll(rows => rows.map(row => row.dataset.key));
+    assert(keys.join() === [claimed.public_key, favorite.public_key].join(), 'only the two repeaters should appear, with the claim pinned first');
+    assert(await rows.first().locator('.claimed-badge').count() === 1, 'pinned row should show My Mesh');
+    assert(await page.evaluate(key => getFavorites().includes(key), claimed.public_key), 'pinned claim should become a favorite');
+    assert(offsets.join() === '0,500', 'expected two bulk pages, got offsets ' + offsets);
+    const calls = await page.evaluate(() => window.__listDetailCalls);
+    assert(calls === 0 && details.length === 0, 'expected 0 list detail calls, got ' + calls + ' before cache and ' + details.length + ' on the network');
+
+    await page.evaluate(key => { location.hash = '#/nodes/' + key; }, omitted.public_key);
+    await page.waitForSelector('#nodeFullBody .node-detail-key');
+    assert(details.length === 1 && details[0] === omitted.public_key, 'explicit navigation should fetch the omitted node once');
+  } finally {
+    await page.close();
+  }
+}
+
+// #2375: tiles wrap to another world, but markers remain at their canonical
+// longitude. Exercise real Leaflet placement, not only the saved JSON.
+async function checkSavedMapView(browser, saved, hash, expected, moveLongitude) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(() => {
+    window.__savedViewError = false;
+    window.addEventListener('unhandledrejection', () => { window.__savedViewError = true; });
+    window.addEventListener('error', () => { window.__savedViewError = true; });
+  });
+  const key = 'ab'.repeat(32);
+  await page.route('**/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    let data = {};
+    if (path === '/api/config/map') data = { center: [DEFAULT_MAP_VIEW.lat, DEFAULT_MAP_VIEW.lng], zoom: DEFAULT_MAP_VIEW.zoom };
+    if (path === '/api/nodes') data = {
+      nodes: [{ public_key: key, name: 'WRAPPED VIEW', role: 'repeater', lat: expected.lat, lon: expected.lng, last_seen: new Date().toISOString(), hash_size: 2 }],
+      has_more: false, total: 1, counts: { repeaters: 1 },
+    };
+    if (path === '/api/observers') data = { observers: [] };
+    return route.fulfill({ json: data });
+  });
+  try {
+    await page.goto(BASE + '/#/tools', { waitUntil: 'domcontentloaded' });
+    await page.evaluate(({ value, hash }) => {
+      localStorage.setItem('map-view', value);
+      localStorage.setItem('meshcore-map-clustering', 'false');
+      history.replaceState(null, '', hash || '#/map');
+    }, { value: saved, hash });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    // Invalid storage must still finish initialization, rather than throw in
+    // setView and leave the map shell empty.
+    await page.waitForFunction(() => document.querySelector('#leaflet-map[data-loaded="true"]') || window.__savedViewError);
+    const loaded = await page.locator('#leaflet-map[data-loaded="true"]').count();
+    assert(loaded, 'map must finish initialization; errors: ' + errors.join('; '));
+    if (moveLongitude != null) {
+      await page.evaluate(lng => window.__mc_map.setView([47.6, lng], 10, { animate: false }), moveLongitude);
+      const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('map-view')));
+      assert(Math.abs(stored.lng - 7.3) < 1e-8, 'moveend must save wrapped longitude; got ' + stored.lng);
+      await page.reload();
+      await page.waitForSelector('#leaflet-map[data-loaded="true"]');
+    }
+    const state = await page.evaluate(key => {
+      const map = window.__mc_map;
+      if (!map) return null;
+      let marker;
+      map.eachLayer(layer => { if (layer._nodeKey === key) marker = layer; });
+      const element = marker && marker.getElement();
+      const rect = element && element.getBoundingClientRect();
+      const bounds = map.getContainer().getBoundingClientRect();
+      return {
+        lat: map.getCenter().lat, lng: map.getCenter().lng, zoom: map.getZoom(),
+        markerX: rect && rect.x,
+        visible: !!rect && rect.width > 0 && rect.height > 0 && rect.right > bounds.left && rect.left < bounds.right && rect.bottom > bounds.top && rect.top < bounds.bottom,
+      };
+    }, key);
+    assert(state, 'map must initialize for saved value ' + saved + '; errors: ' + errors.join('; '));
+    // invalidateSize rounds the center to pixels; allow that sub-pixel drift.
+    assert(Math.abs(state.lat - expected.lat) < 0.01 && Math.abs(state.lng - expected.lng) < 0.01,
+      'expected center ' + JSON.stringify(expected) + ', got ' + JSON.stringify(state));
+    assert(state.zoom === expected.zoom, 'expected zoom ' + expected.zoom + ', got ' + state.zoom);
+    assert(state.visible, 'canonical marker must be inside the map; got ' + JSON.stringify(state));
+    if (hash && hash.includes('node=')) await page.waitForSelector('.leaflet-popup');
+    assert(errors.length === 0, 'map errors: ' + errors.join('; '));
+  } finally {
+    await page.close();
+  }
 }
 
 // #2030: release an old map's asynchronous response only after teardown,
@@ -131,6 +259,45 @@ async function checkMapTeardown(browser, stage, revisit) {
   }
 }
 
+// #2696: the list shows a short preview, while Details links every other key.
+async function checkDuplicateNames(browser) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const nodes = Array.from({ length: 64 }, (_, i) => ({
+    public_key: i.toString(16).padStart(8, '0') + 'b'.repeat(56),
+    name: i % 2 ? 'Default' : 'DEFAULT', role: 'repeater',
+    last_seen: new Date().toISOString(), advert_count: 1,
+  }));
+  const selected = nodes[0];
+  await page.route('**/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/nodes') return route.fulfill({ json: {
+      nodes: [...nodes, selected], total: nodes.length, has_more: false, counts: { repeaters: nodes.length },
+    } });
+    if (path === '/api/nodes/' + selected.public_key) return route.fulfill({ json: { node: selected, recentAdverts: [] } });
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(BASE + '/#/nodes', { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#nodesLeft[data-loaded="true"]');
+    const row = page.locator('#nodesBody tr[data-key="' + selected.public_key + '"]');
+    const badge = row.locator('.dup-name-badge');
+    assert(await badge.textContent() === '(' + nodes.length + ')', 'list badge must count distinct keys across name variants');
+    const title = await badge.getAttribute('title');
+    assert(title && !title.includes(selected.public_key.slice(0, 8)), 'preview must exclude the selected key');
+
+    await row.locator('strong').click();
+    await page.locator('#nodesRight .node-detail-btn').click();
+    const links = page.locator('#nodeFullBody .dup-also-known a');
+    await links.first().waitFor();
+    const hrefs = await links.evaluateAll(anchors => anchors.map(a => a.getAttribute('href')));
+    const expected = nodes.slice(1).map(n => '#/nodes/' + n.public_key);
+    assert(hrefs.sort().join() === expected.sort().join(), 'full detail must link every other key exactly once');
+    assert(title.length <= 200, 'list tooltip grew to ' + title.length + ' characters');
+  } finally {
+    await page.close();
+  }
+}
+
 (async () => {
   const launchOpts = {
     headless: true,
@@ -144,6 +311,7 @@ async function checkMapTeardown(browser, stage, revisit) {
   page.on('pageerror', (e) => console.error('[pageerror]', e.message));
 
   console.log(`\n=== Map /api/nodes pagination E2E against ${BASE} ===`);
+  await step('#2689: Nodes pins only visible claims without fetching filtered details', () => checkFilteredClaims(browser));
 
   const fixture = buildFixture();
   let nodesRequests = 0;
@@ -234,6 +402,24 @@ async function checkMapTeardown(browser, stage, revisit) {
       await step('late ' + stage + ' response after ' + (revisit ? 'map replacement' : 'map teardown'), () => checkMapTeardown(browser, stage, revisit));
     }
   }
+  const center = { lat: 47.6, lng: 7.3, zoom: 10 };
+  for (const lng of [-352.7, 367.3, -1072.7, 1087.3, 7.3]) {
+    await step('saved longitude ' + lng + ' restores the visible canonical marker', () =>
+      checkSavedMapView(browser, JSON.stringify({ ...center, lng }), '#/map', center));
+  }
+  await step('a valid URL viewport wins over saved longitude', () =>
+    checkSavedMapView(browser, JSON.stringify({ ...center, lat: 10, lng: -352.7 }), '#/map?lat=47.6&lon=7.3&zoom=10', center));
+  await step('node highlight still centers and opens its popup', async () =>
+    checkSavedMapView(browser, JSON.stringify({ ...center, lat: 10, lng: -352.7 }), '#/map?node=' + 'ab'.repeat(32), { ...center, zoom: 14 }));
+  for (const saved of ['{', 'null', '{}', '{"lat":91,"lng":7.3,"zoom":10}', '{"lat":47.6,"lng":"bad","zoom":10}', '{"lat":47.6,"lng":7.3,"zoom":null}']) {
+    await step('invalid saved view falls back to server defaults: ' + saved, () =>
+      checkSavedMapView(browser, saved, '#/map', DEFAULT_MAP_VIEW));
+  }
+  for (const lng of [-352.7, 1087.3]) {
+    await step('moving to longitude ' + lng + ' saves a canonical view that reloads visibly', () =>
+      checkSavedMapView(browser, JSON.stringify(center), '#/map', center, lng));
+  }
+  await step('#2696: shared names have short list previews and complete detail links', () => checkDuplicateNames(browser));
   await browser.close();
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed > 0 ? 1 : 0);

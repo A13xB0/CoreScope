@@ -293,6 +293,25 @@
     window.syncBadgeColors();
   }
 
+  // A name in packet text (a channel sender) is not verified by the firmware,
+  // so it names a node only when exactly one node has that name:
+  // case-sensitive first, then ignoring case. Never a partial name, never the
+  // first search hit. nodes: the result of /nodes/search?exact=1&q=<name>
+  // (nodeByNamePath). Returns { node, same }: same is how many nodes share it.
+  window.pickNodeByName = function (nodes, name) {
+    var list = nodes || [];
+    var want = String(name == null ? '' : name).trim();
+    var exact = list.filter(function (n) { return n && n.name === want; });
+    if (!exact.length) {
+      var lower = want.toLowerCase();
+      exact = list.filter(function (n) { return n && n.name && n.name.toLowerCase() === lower; });
+    }
+    return { node: exact.length === 1 ? exact[0] : null, same: exact.length };
+  };
+  window.nodeByNamePath = function (name) {
+    return '/nodes/search?exact=1&q=' + encodeURIComponent(String(name == null ? '' : name).trim());
+  };
+
   window.ROLE_LABELS = {
     repeater: 'Repeaters', companion: 'Companions', room: 'Room Servers',
     sensor: 'Sensors', observer: 'Observers'
@@ -465,9 +484,7 @@
   // #1598: an actively-relaying backbone repeater must not be marked stale
   // just because its last ADVERT is old (firmware default trajectory is 47h
   // flood adverts). #2260: the server folds the relays that can only be this
-  // node into last_heard; last_relayed is NOT used here, because it also
-  // counts 1-byte prefix matches of other repeaters and kept a silent
-  // repeater "Active" for days.
+  // node into last_heard, so the timestamps alone decide.
   // #1845: the single definition of "how recently did we hear from this node",
   // extracted from getNodeStatus so a caller that needs the AGE gets the same
   // answer as the caller that needs the STATUS. Before this, nodes.js carried
@@ -491,17 +508,12 @@
     return newest;
   };
 
-  // 'active' | 'stale', and for a repeater or room passed as an object also
-  // 'uncertain' (#2260): nothing that can only be this node within the
-  // silent window, but its hop prefix, shared with other repeaters, still
-  // shows up in paths (last_relayed). That may be this node or a namesake,
-  // so it is neither proof of life nor of an outage.
+  // 'active' | 'stale'.
   window.getNodeStatus = function (roleOrNode, lastSeenMs) {
-    var role, effectiveMs, node = null;
+    var role, effectiveMs;
     if (roleOrNode && typeof roleOrNode === 'object') {
-      node = roleOrNode;
-      role = node.role || 'companion';
-      effectiveMs = window.getEffectiveHeardMs(node);
+      role = roleOrNode.role || 'companion';
+      effectiveMs = window.getEffectiveHeardMs(roleOrNode);
       if (isNaN(effectiveMs)) effectiveMs = undefined;
     } else {
       role = roleOrNode;
@@ -511,48 +523,25 @@
                   String(role || '').toLowerCase() === 'room';
     var staleMs = isInfra ? HEALTH_THRESHOLDS.infraSilentMs : HEALTH_THRESHOLDS.nodeSilentMs;
     var age = typeof effectiveMs === 'number' ? (Date.now() - effectiveMs) : Infinity;
-    if (age < staleMs) return 'active';
-    if (isInfra && node && node.last_relayed) {
-      var relayedAge = Date.now() - new Date(node.last_relayed).getTime();
-      if (relayedAge < staleMs) return 'uncertain';
-    }
-    return 'stale';
+    return age < staleMs ? 'active' : 'stale';
+  };
+
+  // The status filter a page saved, 'all' for anything the page no longer
+  // offers (the 'uncertain' status existed until v3.20).
+  window.savedStatusFilter = function (key) {
+    var v = localStorage.getItem(key);
+    return v === 'active' || v === 'stale' ? v : 'all';
   };
 
   // ─── Tile URLs ───
   window.TILE_DARK  = 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
   window.TILE_LIGHT = 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png';
 
-  window.getTileUrl = function () {
-    var isDark = document.documentElement.getAttribute('data-theme') === 'dark' ||
-      (document.documentElement.getAttribute('data-theme') !== 'light' &&
-       window.matchMedia('(prefers-color-scheme: dark)').matches);
-    if (!isDark) return TILE_LIGHT;
-    // #1461 followup: honor customizer's dark-tile-provider pick (#1420 / #1430)
-    // when the registry is loaded. Falls back to TILE_DARK if absent.
-    try {
-      if (window.MC_getDarkTileProvider && window.MC_TILE_PROVIDERS) {
-        var id = window.MC_getDarkTileProvider();
-        var p = window.MC_TILE_PROVIDERS[id];
-        if (p && (p.url || p.baseUrl)) {
-          // #1614: providers added in #1533 (carto/osm/stamen) declare
-          // `url` as a function for lazy config resolution. Invoke it so
-          // we always return a string URL template; L.tileLayer otherwise
-          // stringifies the function source and every tile request 404s.
-          var u = p.url || p.baseUrl;
-          return (typeof u === 'function') ? u() : u;
-        }
-      }
-    } catch (_e) {}
-    return TILE_DARK;
-  };
   /* Helper: get the full provider object (for callers that also need the
    * invertFilter or refUrl/attribution). Returns null when no customizer
    * provider applies (light mode, or registry not loaded). */
   window.getActiveTileProvider = function () {
-    var isDark = document.documentElement.getAttribute('data-theme') === 'dark' ||
-      (document.documentElement.getAttribute('data-theme') !== 'light' &&
-       window.matchMedia('(prefers-color-scheme: dark)').matches);
+    var isDark = (typeof window.MC_isDarkTheme === 'function') ? !!window.MC_isDarkTheme() : _tileThemeIsDark();
     if (!isDark) return null;
     try {
       if (window.MC_getDarkTileProvider && window.MC_TILE_PROVIDERS) {
@@ -562,6 +551,76 @@
     } catch (_e) {}
     return null;
   };
+
+  // Theme check for the legacy (registry-not-loaded) path below; kept in sync
+  // with map-tile-providers.js' _isDark(), which is the canonical version.
+  function _tileThemeIsDark() {
+    try {
+      var attr = document.documentElement.getAttribute('data-theme');
+      if (attr === 'dark') return true;
+      if (attr === 'light') return false;
+      return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    } catch (_e) { return false; }
+  }
+
+  /* getTileUrl(): thin wrapper over MC_resolveTile(). Before the node-map
+   * light-tiles refactor this function resolved dark providers from the
+   * registry but returned the bare TILE_LIGHT scalar in light mode — ignoring
+   * the user's Light Mode Provider pick, the operator's lightDefault, and the
+   * Carto key when /api/config/client hadn't landed yet. Callers that only
+   * need the URL can keep calling this; callers that also want attribution /
+   * maxZoom / refUrl / invertFilter should call window.MC_resolveTile()
+   * directly and read the whole descriptor. A vector pick resolves to a style
+   * JSON url, so this returns its raster fallback instead (MC_rasterTileUrl):
+   * callers feed the result to L.tileLayer. */
+  window.getTileUrl = function () {
+    var isDark = (typeof window.MC_isDarkTheme === 'function') ? !!window.MC_isDarkTheme() : _tileThemeIsDark();
+    if (window.MC_resolveTile) {
+      try {
+        var d = window.MC_resolveTile(isDark);
+        return (typeof window.MC_rasterTileUrl === 'function') ? window.MC_rasterTileUrl(d) : d.url;
+      } catch (_e) {}
+    }
+    // Legacy fallback for sandboxes that mock the registry without loading
+    // map-tile-providers.js (mirrors #1614's function-URL contract).
+    if (!isDark) return TILE_LIGHT;
+    try {
+      if (window.MC_getDarkTileProvider && window.MC_TILE_PROVIDERS) {
+        var id = window.MC_getDarkTileProvider();
+        var p = window.MC_TILE_PROVIDERS[id];
+        if (p && (p.url || p.baseUrl)) {
+          var u = p.url || p.baseUrl;
+          return (typeof u === 'function') ? u() : u;
+        }
+      }
+    } catch (_e) {}
+    return TILE_DARK;
+  };
+
+  /* Tear down a Leaflet map that may still be animating. Leaflet 1.9.4's
+   * _animateZoom() schedules setTimeout(_onZoomTransitionEnd, 250) and keeps
+   * no handle, and map.remove() does not cancel it: removing the map inside
+   * that window left the callback to _move() the deleted _mapPane ("reading
+   * '_leaflet_pos'"). The callback is gated on _animatingZoom, so clearing the
+   * flag makes it a no-op. A queued _tryAnimatedZoom frame is already inert
+   * once remove() deletes _mapPane (_animateZoom checks it), and remove()
+   * itself cancels _flyToFrame, _panAnim and _resizeRequest via _stop().
+   * _sizeTimer (invalidateSize's debounced moveend) is the other unowned timer.
+   * Listeners are dropped only AFTER remove(): remove() fires 'unload', which
+   * Leaflet itself relies on (controls detach, the zoom-animation proxy and
+   * BoxZoom clean up) as do callers watching for disposal. Calling off()
+   * first skipped all of that.
+   * Idempotent and null-safe; a failing remove() is logged, not thrown, since
+   * the caller is leaving the page either way. */
+  window.MC_safeRemoveMap = function (map) {
+    if (!map || map._mcRemoved) return;
+    map._mcRemoved = true;
+    map._animatingZoom = false;
+    if (map._sizeTimer) { clearTimeout(map._sizeTimer); map._sizeTimer = null; }
+    try { map.remove(); } catch (e) { console.warn('[map] remove failed:', e); }
+    if (typeof map.off === 'function') { try { map.off(); } catch (_e) {} }
+  };
+
 
   // ─── SNR thresholds ───
   window.SNR_THRESHOLDS = { excellent: 6, good: 0 };
@@ -605,10 +664,40 @@
     flasher: 'https://flasher.meshcore.io/'
   };
 
+  /**
+   * Fits a list of time windows to the packets the server keeps
+   * (PACKET_RETENTION_HOURS, an upper bound: the server may hold less). Windows
+   * beyond it all show the same, so one entry stands for them: "" when the list
+   * has one, else the first window that covers everything. With a "" entry, a
+   * longer window that is selected (a shared link) stays.
+   * @param {HTMLSelectElement} select - ordered from short to long
+   * @param {(value: string) => number} hoursOf - hours of an option value
+   */
+  window.limitWindowsToRetention = function (select, hoursOf) {
+    return window.MeshConfigReady.then(function () {
+      var kept = window.PACKET_RETENTION_HOURS;
+      if (!kept) return;
+      var options = Array.from(select.options);
+      var none = options.find(function (o) { return o.value === ''; });
+      var all = none || options.find(function (o) { return hoursOf(o.value) >= kept; });
+      if (all) all.textContent = 'All data (up to ' + (kept < 48 ? Math.ceil(kept) + ' hours' : Math.ceil(kept / 24) + ' days') + ')';
+      options.forEach(function (o) {
+        if (o === all || o.value === '' || hoursOf(o.value) <= kept) return;
+        if (!o.selected) return o.remove();
+        if (none) return;
+        o.remove();
+        select.value = all.value;
+        select.dispatchEvent(new Event('change'));
+      });
+    });
+  };
+
   // ─── Fetch server overrides ───
-  window.MeshConfigReady = fetch('/api/config/client').then(function (r) { return r.json(); }).then(function (cfg) {
+  window.MeshConfigReady = CSApi.fetch('/api/config/client').then(function (r) { return r.json(); }).then(function (cfg) {
+    if (window.LocationPrivacy) window.LocationPrivacy.fromClientConfig(cfg);
     window.MC_CLIENT_RX_COVERAGE = cfg.clientRxCoverage === true;
     window.MC_CLIENT_RF_SAMPLES = cfg.clientRfSamples === true;
+    window.MC_CLIENT_RX_APP_URL = typeof cfg.clientRxAppUrl === 'string' ? cfg.clientRxAppUrl : '';
     // Coverage is opt-in: the nav link is NOT in static HTML (so the default-off
     // nav matches upstream and the nav-overflow tests). Inject it after Analytics
     // only when enabled, then nudge applyNavPriority (it re-runs on 'resize').
@@ -668,16 +757,32 @@
       if (cfg.map.tiles.darkUrl) window.TILE_DARK = cfg.map.tiles.darkUrl;
       if (cfg.map.tiles.lightUrl) window.TILE_LIGHT = cfg.map.tiles.lightUrl;
     }
-    if (typeof window.MC_initTileRegistry === 'function') window.MC_initTileRegistry(true);
+    // Tropospheric ducting map overlay: present only when the server enables
+    // it. Set before the registry rebuild below, which registers the overlay.
+    window.MC_DUCTING_CFG = (cfg.ducting && typeof cfg.ducting === 'object') ? cfg.ducting : null;
+    // Rebuild the registry from the new config without notifying maps yet:
+    // MC_tileUrlById below needs it (keyed Carto URLs), but maps must not
+    // re-sync before the legacy override and keyed constants are set.
+    if (typeof window.MC_initTileRegistry === 'function') window.MC_initTileRegistry();
     // CARTO raster needs an API key now, so the bare TILE_DARK/TILE_LIGHT
-    // fallbacks have to pick it up as well — getTileUrl() returns TILE_LIGHT
-    // directly in light mode and never consults the registry. Explicit
-    // darkUrl/lightUrl overrides above still win.
+    // fallbacks pick it up here — code that still reads the constants directly
+    // (screens without the registry) gets keyed URLs. Registry-driven surfaces
+    // fetch their URLs lazily through MC_resolveTile() instead.
     if (typeof window.MC_tileUrlById === 'function') {
       var _tOv = (cfg.tiles || (cfg.map && cfg.map.tiles) || {});
+      // Tell MC_resolveTile that explicit operator overrides are in play so
+      // they beat the user's provider pick on every consumer (only the legacy
+      // roles.js path saw them before). Resolved lazily at call time via the
+      // TILE_DARK/TILE_LIGHT scalars, which carry the override URLs above.
+      window.MC_LEGACY_TILE_OVERRIDE = {
+        dark:  !!(_tOv.dark || _tOv.darkUrl),
+        light: !!(_tOv.light || _tOv.lightUrl)
+      };
       if (!_tOv.dark && !_tOv.darkUrl)   window.TILE_DARK  = window.MC_tileUrlById('carto-dark',  window.TILE_DARK);
       if (!_tOv.light && !_tOv.lightUrl) window.TILE_LIGHT = window.MC_tileUrlById('carto-light', window.TILE_LIGHT);
     }
+    // Now notify every map (fromConfig) with the override and constants in place.
+    if (typeof window.MC_initTileRegistry === 'function') window.MC_initTileRegistry(true);
     if (cfg.snrThresholds) Object.assign(SNR_THRESHOLDS, cfg.snrThresholds);
     if (cfg.distThresholds) Object.assign(DIST_THRESHOLDS, cfg.distThresholds);
     if (cfg.maxHopDist != null) window.MAX_HOP_DIST = cfg.maxHopDist;
@@ -694,7 +799,17 @@
       ? { disabledTabs: Array.isArray(cfg.customizer.disabledTabs) ? cfg.customizer.disabledTabs : [] }
       : { disabledTabs: [] };
     // Optional user management: present only when the server enables it.
-    window.MC_USER_MGMT = (cfg.userManagement && cfg.userManagement.enabled) ? { enabled: true, channelProposals: !!cfg.userManagement.channelProposals, notifications: !!cfg.userManagement.notifications, observerLogins: !!cfg.userManagement.observerLogins } : null;
+    // An anonymous static build (CSApi.anonymous) sends no cookies, so it
+    // cannot log anyone in: every account feature stays off there, and
+    // MC_ACCOUNTS_ON_CLASSIC tells the nav to link to classic instead.
+    var userMgmt = (cfg.userManagement && cfg.userManagement.enabled) ? { enabled: true, channelProposals: !!cfg.userManagement.channelProposals, notifications: !!cfg.userManagement.notifications, observerLogins: !!cfg.userManagement.observerLogins } : null;
+    window.MC_USER_MGMT = CSApi.anonymous ? null : userMgmt;
+    window.MC_ACCOUNTS_ON_CLASSIC = !!(CSApi.anonymous && userMgmt);
+    // Radio line-of-sight on the map route view: present only when the
+    // server enables los (route-los.js stays inert while this is null).
+    window.MC_LOS_CFG = (cfg.los && typeof cfg.los === 'object') ? cfg.los : null;
+    // Repeater planner: present only when the server enables planner.
+    window.MC_PLANNER_CFG = (cfg.planner && typeof cfg.planner === 'object') ? cfg.planner : null;
     // #1574 — operator-configurable cap on /live map node count.
     if (cfg.liveMapMaxNodes != null) window.LIVE_MAP_MAX_NODES = cfg.liveMapMaxNodes;
     // #1784 — path trust threshold: minimum hash bytes for mapping evidence.
@@ -702,6 +817,7 @@
     window.PATH_TRUST = cfg.pathTrust && cfg.pathTrust.minHashBytesForMapping
       ? cfg.pathTrust.minHashBytesForMapping
       : 2;
+    window.PACKET_RETENTION_HOURS = Number(cfg.packetRetentionHours) || 0;
     // Sync ROLE_STYLE colors with ROLE_COLORS
     // #1407 — both are now live getters; no manual sync needed. Kept as no-op for clarity.
   }).catch(function () { /* use defaults */ });
@@ -948,6 +1064,21 @@
   window.SKEW_SEVERITY_LABELS = SKEW_SEVERITY_LABELS;
   window.SKEW_SEVERITY_ORDER = SKEW_SEVERITY_ORDER;
 
+  // Rank for a worst-first sort; no_clock is rank 0, so not `|| 9`.
+  window.skewSeverityRank = function (severity) {
+    return Object.prototype.hasOwnProperty.call(SKEW_SEVERITY_ORDER, severity) ? SKEW_SEVERITY_ORDER[severity] : 9;
+  };
+
+  /** Nodes per severity, every severity present (0 when none). */
+  window.countSkewSeverities = function (nodes) {
+    var counts = {};
+    Object.keys(SKEW_SEVERITY_ORDER).forEach(function (k) { counts[k] = 0; });
+    (nodes || []).forEach(function (n) {
+      if (Object.prototype.hasOwnProperty.call(counts, n.severity)) counts[n.severity]++;
+    });
+    return counts;
+  };
+
   /** Format skew seconds into human-readable string like "+2m 34s" or "-15h 22m" */
   window.formatSkew = function(sec) {
     if (sec == null) return '—';
@@ -1020,6 +1151,31 @@
       bytes: bytes,
       prefix: pk ? pk.slice(0, bytes * 2).toUpperCase() : '??',
     };
+  };
+
+  // A reception of a recent advert that measured the node itself: a parsed
+  // empty path (a hop means the observer heard a relay; a missing path is
+  // unknown), not the node's own logged transmission, not the node observing
+  // itself (same exclusions as the server's direct-heard rule). The row's own
+  // observation first, then its observations. Returns { observer, snr, rssi }
+  // or null.
+  window.advertDirectSignal = function (advert, nodePk) {
+    if (!advert) return null;
+    var pk = String(nodePk || '').toLowerCase();
+    var direct = function (o) {
+      if (!o || o.direction === 'tx' || (o.snr == null && o.rssi == null)) return false;
+      if (pk && String(o.observer_id || '').toLowerCase() === pk) return false;
+      var hops;
+      try { hops = JSON.parse(o.path_json); } catch (e) { return false; }
+      return Array.isArray(hops) && hops.length === 0;
+    };
+    var obs = [advert].concat(Array.isArray(advert.observations) ? advert.observations : []);
+    for (var i = 0; i < obs.length; i++) {
+      if (direct(obs[i])) {
+        return { observer: obs[i].observer_name || obs[i].observer_id || '', snr: obs[i].snr, rssi: obs[i].rssi };
+      }
+    }
+    return null;
   };
 
   // The API accumulates route evidence across observations of the same advert.

@@ -115,10 +115,11 @@ func TestAreaFilterWorksForFileAreas(t *testing.T) {
 	if len(got) != 1 || !got["edinburgh"] {
 		t.Errorf("nodes in SCO = %v, want only edinburgh", got)
 	}
-	// config.json areas keep their own path, unchanged.
+	// config.json areas keep their own path: an area with no nodes is an
+	// empty set (filters everything out), not nil (no filter).
 	cfg.Areas = belgium()
-	if got := s.resolveAreaNodes("BEL"); got != nil {
-		t.Errorf("no Belgian nodes, got %v", got)
+	if got := s.resolveAreaNodes("BEL"); got == nil || len(got) != 0 {
+		t.Errorf("no Belgian nodes: want an empty set, got %v", got)
 	}
 }
 

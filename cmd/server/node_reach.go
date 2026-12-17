@@ -16,24 +16,20 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/meshcore-analyzer/dbschema"
+	"github.com/meshcore-analyzer/packetpath"
 	"golang.org/x/sync/singleflight"
 )
 
-// reachScanRowLimit hard-caps the windowed observation scan so a hot relay node
-// with weeks of traffic can't pull an unbounded result set into memory. A node
-// with >200k matching observations in the window is far past dashboard scale;
-// beyond the cap the counts are a (still representative) truncation. The LIKE
-// filter is unavoidably a text scan of path_json over the timestamp-narrowed
-// window — an indexed path-token column would need an ingestor-side schema
-// migration (the server is read-only by invariant), so it's a follow-up.
-// var (not const) so tests can lower the cap to exercise the truncation path
-// without inserting 200k rows.
+// reachScanRowLimit bounds the matching observations used for attribution.
+// Neither scan guarantees chronological order. Tests lower this cap to
+// exercise truncation without inserting 200k rows.
 var reachScanRowLimit = 200000
 
 // pathRow is one observation fed to attributeDirections. path tokens are
 // uppercase hex hop prefixes (as stored in observations.path_json). SNR is a
 // value + validity flag (not *float64) to avoid a heap escape per row.
 type pathRow struct {
+	routeType   int    // header route type; -1 when the transmission has none
 	observerPK  string // lowercase pubkey of the observer (may be "")
 	fromPubkey  string // lowercase originator pubkey (may be "")
 	payloadType int
@@ -49,10 +45,11 @@ type obsAgg struct {
 }
 
 type dirCounts struct {
-	we    map[string]int
-	they  map[string]int
-	obs   map[string]obsAgg // value map — no per-observer heap alloc
-	relay int
+	we     map[string]int
+	they   map[string]int
+	obs    map[string]obsAgg // value map — no per-observer heap alloc
+	proven map[string]bool   // neighbours seen in a path with packetpath.FarLinkHashBytes hashes
+	relay  int
 }
 
 // attributeDirections walks each path and attributes directional evidence for
@@ -66,15 +63,27 @@ func attributeDirections(rows []pathRow, ourTokens map[string]bool, ourPK string
 	// modest fan-out.
 	const hint = 64
 	d := dirCounts{
-		we:   make(map[string]int, hint),
-		they: make(map[string]int, hint),
-		obs:  make(map[string]obsAgg, hint),
+		we:     make(map[string]int, hint),
+		they:   make(map[string]int, hint),
+		obs:    make(map[string]obsAgg, hint),
+		proven: make(map[string]bool, hint),
 	}
 	for _, r := range rows {
 		n := len(r.path)
 		if n == 0 {
 			continue
 		}
+		// Only a flood path lists hops that transmitted, in order. A
+		// direct-route path is the remaining route and TRACE path bytes are
+		// SNR values, so neither says who heard whom.
+		if !packetpath.PathHopsTransmitted(r.routeType, byte(r.payloadType)) {
+			continue
+		}
+		// A node is not in the path of its own flood: that hop is a namesake.
+		if r.fromPubkey == ourPK {
+			continue
+		}
+		proven := len(r.path[0]) >= 2*packetpath.FarLinkHashBytes // one hash size per packet
 		hit := false
 		for i, tok := range r.path {
 			if !ourTokens[tok] {
@@ -85,17 +94,29 @@ func attributeDirections(rows []pathRow, ourTokens map[string]bool, ourPK string
 			if i > 0 {
 				if pk := resolve(r.path[i-1]); pk != "" && pk != ourPK {
 					d.we[pk]++
+					if proven {
+						d.proven[pk] = true
+					}
 				}
 			} else if r.payloadType == PayloadADVERT && r.fromPubkey != "" && r.fromPubkey != ourPK {
 				d.we[r.fromPubkey]++
+				if proven {
+					d.proven[r.fromPubkey] = true
+				}
 			}
 			// successor → it heard us; or if we're the last hop, the observer did
 			if i < n-1 {
 				if pk := resolve(r.path[i+1]); pk != "" && pk != ourPK {
 					d.they[pk]++
+					if proven {
+						d.proven[pk] = true
+					}
 				}
 			} else if r.observerPK != "" && r.observerPK != ourPK {
 				d.they[r.observerPK]++
+				if proven {
+					d.proven[r.observerPK] = true
+				}
 				a := d.obs[r.observerPK] // value copy; read-modify-write
 				a.count++
 				if r.snrValid {
@@ -112,9 +133,28 @@ func attributeDirections(rows []pathRow, ourTokens map[string]bool, ourPK string
 	return d
 }
 
+// heardDirectly reports whether the observer received an advert of the node
+// without a hop in between, in the packets in memory. Pubkeys are lower case.
+func (s *PacketStore) heardDirectly(node, observer string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, tx := range s.byNode[node] {
+		if tx.RouteType == nil || tx.PayloadType == nil || *tx.PayloadType != PayloadADVERT ||
+			!packetpath.EmptyPathHeardOriginator(*tx.RouteType, byte(*tx.PayloadType)) ||
+			tx.noEvidence() || !strings.EqualFold(extractFromNode(tx), node) {
+			continue
+		}
+		for _, o := range tx.Observations {
+			if strings.EqualFold(o.ObserverID, observer) && !o.isOwnTransmission() && len(parsePathJSON(o.PathJSON)) == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // reliableTokens returns the uppercase hex prefixes (1, 2, 3 byte) of pubkey
-// that are UNIQUE among relay-capable nodes in pm AND resolve to pubkey itself.
-// 1-byte prefixes almost always collide and are excluded. The self-check matters
+// that certainly name pubkey as a path hop (certainHopNode). The self-check matters
 // for non-relay targets (companion/sensor): pm only holds path-capable roles, so
 // a companion's prefix could otherwise be "unique" while pointing at an unrelated
 // relay — which would then credit that relay's traffic to the companion.
@@ -126,24 +166,20 @@ func reliableTokens(pubkey string, pm *prefixMap) map[string]bool {
 			continue
 		}
 		p := lpk[:l]
-		if pm != nil && len(pm.m[p]) == 1 && strings.EqualFold(pm.m[p][0].PublicKey, pubkey) {
+		if n := certainHopNode(p, pm); n != nil && strings.EqualFold(n.PublicKey, pubkey) {
 			out[strings.ToUpper(p)] = true
 		}
 	}
 	return out
 }
 
-// uniqueResolve returns the single relay pubkey (lowercase) for a hop token, or
-// "" when the token resolves to zero or multiple candidates (conservative).
+// uniqueResolve returns the lowercase pubkey a hop token certainly names
+// (certainHopNode), "" otherwise.
 // Callers should memoize across a request (see newResolver) so the per-hop
 // ToLower + map lookup runs once per distinct token, not once per row.
 func uniqueResolve(pm *prefixMap, token string) string {
-	if pm == nil {
-		return ""
-	}
-	cands := pm.m[strings.ToLower(token)]
-	if len(cands) == 1 {
-		return strings.ToLower(cands[0].PublicKey)
+	if n := certainHopNode(token, pm); n != nil {
+		return strings.ToLower(n.PublicKey)
 	}
 	return ""
 }
@@ -251,8 +287,9 @@ type NodeReachInfo struct {
 	ConfiguredScopeAt string `json:"configured_scope_at,omitempty"`
 }
 type NodeReachWindow struct {
-	Days  int    `json:"days"`
-	Since string `json:"since"`
+	Days      int    `json:"days"`
+	Since     string `json:"since"`
+	Truncated bool   `json:"truncated"`
 }
 type NodeReachImportance struct {
 	NeighborDegree     int `json:"neighbor_degree"`
@@ -287,9 +324,13 @@ type NodeReachResponse struct {
 	Node            NodeReachInfo       `json:"node"`
 	Window          NodeReachWindow     `json:"window"`
 	ReliableTokens  []string            `json:"reliable_tokens"`
+	MinPrefixBytes  int                 `json:"min_prefix_bytes"`
 	Importance      NodeReachImportance `json:"importance"`
 	DirectObservers []NodeReachObserver `json:"direct_observers"`
 	Links           []NodeReachLink     `json:"links"`
+	// FarLinksLeftOut counts neighbours over packetpath.FarLinkKm away that no
+	// 3-byte hash proves.
+	FarLinksLeftOut int `json:"far_links_left_out"`
 }
 
 func fptr(v float64) *float64 { return &v }
@@ -335,12 +376,6 @@ type reachCacheEntry struct {
 type reachState struct {
 	cacheMu sync.RWMutex
 	cache   map[string]reachCacheEntry
-	// cold bounds how many cold-cache reach scans run at the same time.
-	// singleflight only collapses identical keys; distinct (pubkey, days)
-	// keys each start a scan, and the endpoint is unauthenticated, so
-	// without a cap a handful of requests can hold every SQLite reader.
-	// Zero value is ready to use (see node_reach_cold_limit.go).
-	cold reachColdLimiter
 	// beforeFlight is a test hook run between the cache check and the
 	// singleflight call; nil in production.
 	beforeFlight func()
@@ -357,6 +392,14 @@ type reachState struct {
 
 	degreeMu   sync.Mutex
 	degreeSnap *degreeSnapshot
+
+	// rankView is the visible, ranked population built from degreeSnap (see
+	// neighbor_rank.go). Guarded by degreeMu; rebuilt only when the snapshot
+	// pointer or the node-visibility generation changes.
+	rankView *neighborRankView
+	// beforeRankStore is a test hook run after a view is built, before it is
+	// stored; nil in production.
+	beforeRankStore func()
 }
 
 // reachCacheGet returns the cached marshalled JSON for key. The returned slice
@@ -490,7 +533,10 @@ func (s *Server) handleNodeReach(w http.ResponseWriter, r *http.Request) {
 	// up to the TTL. Cheap: one map reset under the cache mutex, only when
 	// the gen actually moved (#1629 round-2, adversarial #5).
 	s.reachPurgeIfBlacklistGenChanged(gen)
-	cacheKey := pubkey + "|" + strconv.Itoa(days) + "|g" + strconv.FormatUint(gen, 10)
+	// The visibility generation (hidden prefixes, geo_filter, blacklist) is
+	// part of the key too: the card's rank is placed among visible nodes, so
+	// a rule change must not serve a rank computed under the old rules.
+	cacheKey := pubkey + "|" + strconv.Itoa(days) + "|g" + strconv.FormatUint(gen, 10) + "|v" + s.nodeVisibilityGen()
 	if raw, ok := s.reachCacheGet(cacheKey); ok {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write(raw)
@@ -510,10 +556,10 @@ func (s *Server) handleNodeReach(w http.ResponseWriter, r *http.Request) {
 		}
 		// Taken only here, after the cache recheck: a warm hit never waits
 		// for a slot, and a coalesced herd on one key takes one slot.
-		if aErr := s.reach.cold.acquire(r.Context()); aErr != nil {
+		if aErr := s.coldScans.acquire(r.Context()); aErr != nil {
 			return nil, aErr
 		}
-		defer s.reach.cold.release()
+		defer s.coldScans.release()
 		resp, ok, cErr := s.computeNodeReach(r.Context(), pubkey, days)
 		if cErr != nil {
 			// Real backend failure (e.g. DB scan exploded) — propagate so the
@@ -532,7 +578,7 @@ func (s *Server) handleNodeReach(w http.ResponseWriter, r *http.Request) {
 		s.reachCachePut(cacheKey, raw)
 		return raw, nil
 	})
-	if errors.Is(err, errReachColdBusy) {
+	if errors.Is(err, errColdScanBusy) {
 		writeReachColdBusy429(w)
 		return
 	}
@@ -557,6 +603,16 @@ func (s *Server) handleNodeReach(w http.ResponseWriter, r *http.Request) {
 	w.Write(raw)
 }
 
+// reachMinPrefixBytes is the shortest hop prefix the prefix map accepts as
+// evidence (pathTrust.minHashBytesForMapping): the threshold reliableTokens
+// and the resolver applied, reported so the page can say which lengths count.
+func reachMinPrefixBytes(pm *prefixMap) int {
+	if pm == nil {
+		return packetpath.DefaultMinHashBytesForMapping
+	}
+	return pm.trust.MinHashBytesOrDefault()
+}
+
 // computeNodeReach does the read-only scan + assembly. ok=false → 404
 // (target node not present / inputs unavailable). A non-nil error signals a
 // real backend failure (e.g. DB scan exploded) — caller should render 500,
@@ -574,20 +630,21 @@ func (s *Server) computeNodeReach(ctx context.Context, pubkey string, days int) 
 	tokens := reliableTokens(pubkey, pm)
 
 	since := time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour)
-	sinceEpoch := since.Unix()
+	window := NodeReachWindow{Days: days, Since: since.Format(time.RFC3339)}
 
 	var d dirCounts
 	if len(tokens) > 0 {
-		rows, err := s.scanReachRows(ctx, tokens, sinceEpoch)
+		rows, truncated, err := s.scanReachRows(ctx, tokens, since.Unix())
 		if err != nil {
 			return NodeReachResponse{}, false, err
 		}
+		window.Truncated = truncated
 		d = attributeDirections(rows, tokens, pubkey, newResolver(pm))
 	} else {
 		d = dirCounts{we: map[string]int{}, they: map[string]int{}, obs: map[string]obsAgg{}}
 	}
 
-	// importance: neighbor_edges degree + rank (all-time). Served from a
+	// importance: neighbor_edges degree + rank (whatever the window). Served from a
 	// coarse-TTL snapshot so the full UNION+GROUP-BY aggregate runs at most
 	// once per snapshotTTL, not on every cache miss.
 	degree, rank, nodesWithEdges := s.reachDegreeRank(ctx, pubkey)
@@ -606,7 +663,7 @@ func (s *Server) computeNodeReach(ctx context.Context, pubkey string, days int) 
 
 	// assemble links
 	links := make([]NodeReachLink, 0, len(d.we)+len(d.they))
-	bidir := 0
+	bidir, farLeftOut := 0, 0
 	seen := make(map[string]bool, len(d.we)+len(d.they))
 	for pk := range d.we {
 		seen[pk] = true
@@ -615,12 +672,23 @@ func (s *Server) computeNodeReach(ctx context.Context, pubkey string, days int) 
 		seen[pk] = true
 	}
 	for pk := range seen {
-		we, they := d.we[pk], d.they[pk]
 		info := nodeMap[pk]
+		// Every direct observer is also a link (they heard the last hop).
+		// Apply the identity rules before deriving the visible list counts.
+		if s.cfg.IsBlacklisted(pk) || s.cfg.IsNameHidden(info.Name) || s.cfg.IsObserverBlacklisted(pk) {
+			delete(d.obs, pk)
+			continue
+		}
+		we, they := d.we[pk], d.they[pk]
 		lat, lon := gpsPtrs(info)
 		var dist *float64
 		if self.HasGPS && info.HasGPS {
 			dist = fptr(haversineKm(self.Lat, self.Lon, info.Lat, info.Lon))
+		}
+		if dist != nil && *dist > packetpath.FarLinkKm && !d.proven[pk] && !s.store.heardDirectly(pubkey, pk) && !s.store.heardDirectly(pk, pubkey) {
+			delete(d.obs, pk)
+			farLeftOut++
+			continue
 		}
 		b := we > 0 && they > 0
 		if b {
@@ -673,46 +741,41 @@ func (s *Server) computeNodeReach(ctx context.Context, pubkey string, days int) 
 		Node: NodeReachInfo{Pubkey: pubkey, Name: self.Name, Role: self.Role,
 			Lat: selfLat, Lon: selfLon, FirstSeen: firstSeen,
 			DefaultScope: defScope, ConfiguredScope: confScope, ConfiguredScopeAt: confAt},
-		Window:         NodeReachWindow{Days: days, Since: since.Format(time.RFC3339)},
+		Window:         window,
 		ReliableTokens: toks,
+		MinPrefixBytes: reachMinPrefixBytes(pm),
 		Importance: NodeReachImportance{
 			NeighborDegree: degree, DegreeRank: rank, NodesWithEdges: nodesWithEdges,
 			RelayObservations: d.relay, BidirectionalLinks: bidir, DirectObservers: len(directObs),
 		},
 		DirectObservers: directObs,
 		Links:           links,
+		FarLinksLeftOut: farLeftOut,
 	}, true, nil
 }
 
 // --- neighbor-degree snapshot ---------------------------------------------
 // The degree/rank importance is identical across all reach requests except the
 // pubkey match, so the full neighbor_edges aggregate is computed once and shared
-// behind a coarse TTL. Rank is a binary search over the descending degree list.
+// behind a coarse TTL. Placement among visible nodes is the rank view built
+// from it (neighbor_rank.go).
 const reachDegreeTTL = 60 * time.Second
 
 type degreeSnapshot struct {
-	at         time.Time
-	total      int            // nodes that have any edge
-	deg        map[string]int // lowercase pubkey → neighbour count
-	sortedDesc []int          // degrees sorted descending, for rank
+	at  time.Time
+	deg map[string]int // lowercase pubkey → neighbour count
 }
 
+// reachDegreeRank returns the node's own neighbour degree (counted even when a
+// neighbour is hidden), its placement in the shared visible rank view (0 when
+// it is not in the view: no edges, or hidden), and the view size. The same
+// view serves /api/nodes/neighbor-rank, so the card and the list agree.
 func (s *Server) reachDegreeRank(ctx context.Context, pubkey string) (degree, rank, total int) {
-	snap := s.getDegreeSnapshot(ctx)
-	if snap == nil {
+	view := s.getNeighborRankView(ctx)
+	if view == nil {
 		return 0, 0, 0
 	}
-	degree = snap.deg[pubkey]
-	if degree == 0 {
-		// No edges → not ranked. rank=0 is the documented "off-the-list" value;
-		// avoids the nonsensical "#N+1 / N" the binary search would produce.
-		return 0, 0, snap.total
-	}
-	// rank = 1 + (number of nodes with strictly higher degree). sortedDesc is
-	// descending, so the count of entries > degree is the first index whose
-	// value is <= degree.
-	rank = 1 + sort.Search(len(snap.sortedDesc), func(i int) bool { return snap.sortedDesc[i] <= degree })
-	return degree, rank, snap.total
+	return view.snap.deg[pubkey], view.rankOf(pubkey), len(view.rows)
 }
 
 func (s *Server) getDegreeSnapshot(ctx context.Context) *degreeSnapshot {
@@ -729,10 +792,14 @@ func (s *Server) getDegreeSnapshot(ctx context.Context) *degreeSnapshot {
 	// Rebuild WITHOUT holding the lock so concurrent reach requests aren't
 	// serialized behind the aggregate query. A brief cold-start herd may run a
 	// few redundant queries; the last writer wins.
+	// Only edges whose both ends are 64-char pubkeys count: rows with an empty
+	// or short key would otherwise inflate real nodes' degrees and surface a
+	// nameless entry. length() is portable across SQLite and Postgres; hex-ness
+	// is checked per key below.
 	rows, err := s.db.conn.QueryContext(ctx, `
 		SELECT pk, COUNT(*) neigh FROM (
-			SELECT node_a pk FROM neighbor_edges
-			UNION ALL SELECT node_b FROM neighbor_edges
+			SELECT node_a pk FROM neighbor_edges WHERE length(node_a) = 64 AND length(node_b) = 64
+			UNION ALL SELECT node_b FROM neighbor_edges WHERE length(node_a) = 64 AND length(node_b) = 64
 		) GROUP BY pk`)
 	if err != nil {
 		log.Printf("[reach] degree snapshot query failed: %v (serving stale)", err)
@@ -740,7 +807,6 @@ func (s *Server) getDegreeSnapshot(ctx context.Context) *degreeSnapshot {
 	}
 	defer rows.Close()
 	deg := make(map[string]int)
-	var sortedDesc []int
 	for rows.Next() {
 		var pk string
 		var neigh int
@@ -748,15 +814,15 @@ func (s *Server) getDegreeSnapshot(ctx context.Context) *degreeSnapshot {
 			log.Printf("[reach] degree snapshot scan failed: %v (serving stale)", err)
 			return stale
 		}
-		deg[strings.ToLower(pk)] = neigh
-		sortedDesc = append(sortedDesc, neigh)
+		if pk = strings.ToLower(pk); isHexPubkey(pk) {
+			deg[pk] += neigh // += : mixed-case spellings of one key merge
+		}
 	}
 	if err := rows.Err(); err != nil {
 		log.Printf("[reach] degree snapshot iteration failed: %v (serving stale)", err)
 		return stale
 	}
-	sort.Sort(sort.Reverse(sort.IntSlice(sortedDesc)))
-	snap := &degreeSnapshot{at: time.Now(), total: len(deg), deg: deg, sortedDesc: sortedDesc}
+	snap := &degreeSnapshot{at: time.Now(), deg: deg}
 	s.reach.degreeMu.Lock()
 	s.reach.degreeSnap = snap
 	s.reach.degreeMu.Unlock()
@@ -775,11 +841,12 @@ func reachScanSQL(nTokens int) string {
 	for i := range likes {
 		likes[i] = "o.path_json LIKE ?"
 	}
-	return `SELECT LOWER(COALESCE(obs.id,'')), LOWER(COALESCE(t.from_pubkey,'')), COALESCE(t.payload_type,0), o.path_json, o.snr
+	return `SELECT LOWER(COALESCE(obs.id,'')), LOWER(COALESCE(t.from_pubkey,'')), COALESCE(t.route_type,-1), COALESCE(t.payload_type,0), o.path_json, o.snr, o.rssi
 	      FROM observations o
 	      CROSS JOIN transmissions t ON t.id = o.transmission_id
-	      LEFT JOIN observers obs ON obs.rowid = o.observer_idx
-	      WHERE o.timestamp >= ? AND (` + strings.Join(likes, " OR ") + `)
+	      LEFT JOIN observers obs ON obs.idx = o.observer_idx
+	      WHERE o.timestamp >= ? AND o.direction IS NOT 'tx'
+	        AND (` + strings.Join(likes, " OR ") + `)
 	      LIMIT ?`
 }
 
@@ -787,23 +854,23 @@ func reachScanSQL(nTokens int) string {
 // token, with the originator + observer + snr needed for attribution. Observer
 // id and originator pubkey are lowercased in SQL (not per row), the path slice
 // is uppercased in place (no second allocation), and the result is hard-capped
-// at reachScanRowLimit.
+// at reachScanRowLimit. The boolean reports whether more matches existed.
 //
 // Returns a non-nil error if the underlying QueryContext or rows.Err() fails;
 // callers MUST treat that as a 500 (issue #1631 — previously the error was
 // swallowed, surfacing a transient DB failure as a misleading 404 / empty
 // reach to operators).
-func (s *Server) scanReachRows(ctx context.Context, tokens map[string]bool, sinceEpoch int64) ([]pathRow, error) {
+func (s *Server) scanReachRows(ctx context.Context, tokens map[string]bool, sinceEpoch int64) ([]pathRow, bool, error) {
 	if len(tokens) == 0 {
-		return nil, nil // defensive: an empty LIKE chain would render `AND ()` (SQL error)
+		return nil, false, nil // defensive: an empty LIKE chain would render `AND ()` (SQL error)
 	}
 	// Prefer the inverted hop index when the ingestor's backfill has covered
 	// this window: a token seek instead of a substring scan of every
 	// observation in the window (which, cold, outlives the HTTP WriteTimeout).
 	if s.reachHopIndexCovers(ctx, sinceEpoch) {
-		rows, err := s.scanReachRowsIndexed(ctx, tokens, sinceEpoch)
+		rows, truncated, err := s.scanReachRowsIndexed(ctx, tokens, sinceEpoch)
 		if err == nil {
-			return rows, nil
+			return rows, truncated, nil
 		}
 		// The coverage check and the scan are separate queries, and the ingestor
 		// drops the index when hopIndexDays is set to 0: a removal between the
@@ -823,29 +890,37 @@ func (s *Server) scanReachRows(ctx context.Context, tokens map[string]bool, sinc
 	for _, tok := range toks {
 		args = append(args, "%\""+tok+"\"%")
 	}
-	args = append(args, reachScanRowLimit)
 	return s.readReachRows(ctx, reachScanSQL(len(toks)), args)
 }
 
 // readReachRows runs a reach scan query (column order fixed by the callers) and
 // folds the result into pathRows. Shared by the LIKE scan and the indexed scan
 // so both apply identical row handling and truncation accounting.
-func (s *Server) readReachRows(ctx context.Context, q string, args []interface{}) ([]pathRow, error) {
-	rows, err := s.db.conn.QueryContext(ctx, q, args...)
+func (s *Server) readReachRows(ctx context.Context, q string, args []interface{}) ([]pathRow, bool, error) {
+	// Both queries bind LIMIT last. One extra match distinguishes a full
+	// window at the limit from a partial one without a separate count.
+	limit := reachScanRowLimit
+	rows, err := s.db.conn.QueryContext(ctx, q, append(args, limit+1)...)
 	if err != nil {
 		log.Printf("[reach] scan query failed: %v", err)
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	// Modest preallocation: most nodes return far fewer than the cap, so seed a
 	// reasonable capacity rather than reserving reachScanRowLimit up front.
 	out := make([]pathRow, 0, 2048)
 	var skipped int // malformed/empty rows discarded — surfaced below so ingest bugs aren't silent
+	var truncated bool
 	for rows.Next() {
+		// Discarded rows also consume SQL slots. Never decode the extra row.
+		if len(out)+skipped == limit {
+			truncated = true
+			continue
+		}
 		var oid, fpk, pj string
-		var pt int
-		var snr sql.NullFloat64
-		if err := rows.Scan(&oid, &fpk, &pt, &pj, &snr); err != nil {
+		var rt, pt int
+		var snr, rssi sql.NullFloat64
+		if err := rows.Scan(&oid, &fpk, &rt, &pt, &pj, &snr, &rssi); err != nil {
 			skipped++
 			continue
 		}
@@ -854,9 +929,9 @@ func (s *Server) readReachRows(ctx context.Context, q string, args []interface{}
 			skipped++
 			continue
 		}
-		pr := pathRow{observerPK: oid, fromPubkey: fpk, payloadType: pt, path: path}
-		if snr.Valid {
-			pr.snr = snr.Float64
+		pr := pathRow{routeType: rt, observerPK: oid, fromPubkey: fpk, payloadType: pt, path: path}
+		if v := obsSNR(snr, rssi); v != nil {
+			pr.snr = *v
 			pr.snrValid = true
 		}
 		out = append(out, pr)
@@ -866,9 +941,9 @@ func (s *Server) readReachRows(ctx context.Context, q string, args []interface{}
 	}
 	if err := rows.Err(); err != nil {
 		log.Printf("[reach] scan rows iteration failed: %v", err)
-		return nil, err
+		return nil, false, err
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 // reachHopIndexCovers reports whether observation_hops can answer a window that
@@ -889,7 +964,7 @@ func (s *Server) reachHopIndexCovers(ctx context.Context, sinceEpoch int64) bool
 // upper-cased with SQLite's ASCII UPPER (LIKE ignores ASCII case; the index
 // stores UPPER(hop)), and IN (subquery) keeps an observation that matches
 // several tokens to one row.
-func (s *Server) scanReachRowsIndexed(ctx context.Context, tokens map[string]bool, sinceEpoch int64) ([]pathRow, error) {
+func (s *Server) scanReachRowsIndexed(ctx context.Context, tokens map[string]bool, sinceEpoch int64) ([]pathRow, bool, error) {
 	toks := make([]string, 0, len(tokens))
 	for tok := range tokens {
 		toks = append(toks, tok)
@@ -901,12 +976,13 @@ func (s *Server) scanReachRowsIndexed(ctx context.Context, tokens map[string]boo
 		marks[i] = "UPPER(?)"
 		args = append(args, tok)
 	}
-	args = append(args, sinceEpoch, reachScanRowLimit)
-	q := `SELECT LOWER(COALESCE(obs.id,'')), LOWER(COALESCE(t.from_pubkey,'')), COALESCE(t.payload_type,0), o.path_json, o.snr
+	args = append(args, sinceEpoch)
+	q := `SELECT LOWER(COALESCE(obs.id,'')), LOWER(COALESCE(t.from_pubkey,'')), COALESCE(t.route_type,-1), COALESCE(t.payload_type,0), o.path_json, o.snr, o.rssi
 	      FROM observations o
 	      JOIN transmissions t ON t.id = o.transmission_id
-	      LEFT JOIN observers obs ON obs.rowid = o.observer_idx
+	      LEFT JOIN observers obs ON obs.idx = o.observer_idx
 	      WHERE o.id IN (SELECT observation_id FROM observation_hops WHERE hop IN (` + strings.Join(marks, ",") + `) AND timestamp >= ?)
+	        AND o.direction IS NOT 'tx'
 	      LIMIT ?`
 	return s.readReachRows(ctx, q, args)
 }

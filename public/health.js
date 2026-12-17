@@ -222,6 +222,7 @@
     map = L.map(el, { zoomControl: true, attributionControl: false, scrollWheelZoom: false });
     if (typeof window._applyTilesToNodeMap === 'function') window._applyTilesToNodeMap(map);
     else L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', { maxZoom: 18 }).addTo(map);
+    if (typeof window.MC_addAttribution === 'function') window.MC_addAttribution(map);
     var bad = getComputedStyle(document.documentElement).getPropertyValue('--status-red').trim() || '#ef4444';
     var muted = getComputedStyle(document.documentElement).getPropertyValue('--text-muted').trim() || '#888';
     st.recent.forEach(function (i) { if (i.lat != null) L.circleMarker([i.lat, i.lon], { radius: 5, color: '#fff', weight: 1, fillColor: muted, fillOpacity: 0.9 }).bindTooltip(esc(i.name) + ' · back').addTo(map); });

@@ -42,10 +42,6 @@ type notifyInput struct {
 	States   []users.NotifyState
 	Nodes    map[string]notifyNode // watched nodes, plus every foreign node when an admin chose foreign.new
 	Heard    map[string]time.Time  // newest packet certainly from the node (node page "Last Heard", #2260)
-	// SharedSeen is, per repeater and room, when its hop prefix (shared with
-	// other repeaters, last_relayed) was last in a path. Not evidence: it
-	// only explains an offline mail for a node that is "uncertain" in the UI.
-	SharedSeen map[string]time.Time
 	// OfflineAfter is the learned offline threshold per node (#2260,
 	// adaptiveOffline); a node without one, or with one beyond its role's
 	// silent window, uses that window.
@@ -81,12 +77,9 @@ type notifyChange struct {
 	Name      string // display name at evaluation time
 	To        string // users.NotifyGood, users.NotifyBad or users.NotifyTold
 	BatteryMv *int   // node.battery only
-	// SharedSeen: node.offline only, when the node's shared hop prefix was
-	// still in a path after its last certain packet (zero otherwise).
-	SharedSeen time.Time
-	Text       string // node.external only: the alert text ("" when resolved)
-	URL        string // node.external only: the alert's link, "" for the node page
-	At         time.Time
+	Text      string // node.external only: the alert text ("" when resolved)
+	URL       string // node.external only: the alert's link, "" for the node page
+	At        time.Time
 }
 
 // notifyResult: Changes per user, ordered by event then name; States are
@@ -128,9 +121,7 @@ func nodeLabel(n notifyNode, known bool, pk string) string {
 // nodeOnlineState is good when the node was heard within its role's silent
 // window, like roles.js getNodeStatus: the latest of last_seen and the packet
 // store's certain last heard (its own packets and relay hops that can only be
-// this node, #2260). last_relayed is not evidence: it also counts 1-byte
-// prefix matches shared with other repeaters, which kept a silent repeater
-// "online" for days. The window is the role's silent window, or the node's
+// this node, #2260). The window is the role's silent window, or the node's
 // learned OfflineAfter when that is shorter (adaptiveOffline). A node
 // missing from the analyzer database is bad. While prev is good, the
 // latest evidence is never older than in.IngestResumedAt (the outage grace).
@@ -211,7 +202,7 @@ func observerState(o notifyObserver, h HealthThresholds, now, resumed time.Time,
 // afterwards a new or returning alert is a bad change and a stored bad alert
 // missing from the feed is a good (resolved) change.
 func evalExternal(res *notifyResult, prev map[users.NotifyKey]string, bad []string, current map[string]externalAlert,
-	uid int64, pk, name string, mailing bool, now time.Time) {
+	uid int64, pk, name string, now time.Time) {
 	base := users.NotifyKey{UserID: uid, Event: users.NotifyNodeExternal, Subject: pk + "/" + externalBaselineKey}
 	_, baselined := prev[base]
 	if !baselined {
@@ -220,7 +211,7 @@ func evalExternal(res *notifyResult, prev map[users.NotifyKey]string, bad []stri
 	emit := func(key, state string, a externalAlert) {
 		k := users.NotifyKey{UserID: uid, Event: users.NotifyNodeExternal, Subject: pk + "/" + key}
 		res.States = append(res.States, users.NotifyState{NotifyKey: k, State: state, ChangedAt: now})
-		if baselined && mailing {
+		if baselined {
 			res.Changes[uid] = append(res.Changes[uid], notifyChange{Event: users.NotifyNodeExternal, Subject: k.Subject,
 				Name: name, To: state, Text: a.Text, URL: a.URL, At: now})
 		}
@@ -243,8 +234,8 @@ func evalExternal(res *notifyResult, prev map[users.NotifyKey]string, bad []stri
 // stored without a change (a restart or a new watch never mails); a stored
 // state that differs is a change. Users missing from Accounts are skipped.
 // A user with watches but no preferences row gets the defaults (enabled,
-// node events). A disabled user's states are kept current without changes,
-// so turning notifications on again never mails what happened while off.
+// node events). Changes are reported regardless of email preference so each
+// destination can decide whether to deliver them.
 // Admin events are evaluated only for admins; a non-admin's admin-event
 // rows are dropped, like opting out, so a re-promotion starts silently.
 func evaluateNotifications(in notifyInput) notifyResult {
@@ -298,7 +289,6 @@ func evaluateNotifications(in notifyInput) notifyResult {
 	for _, uid := range defaulted {
 		prefs = append(prefs, users.DefaultNotifyPrefs(uid))
 	}
-	mailing := false // Enabled of the user being evaluated
 	store := func(k users.NotifyKey, state string) {
 		res.States = append(res.States, users.NotifyState{NotifyKey: k, State: state, ChangedAt: in.Now})
 	}
@@ -308,7 +298,7 @@ func evaluateNotifications(in notifyInput) notifyResult {
 			return
 		}
 		store(k, state)
-		if had && mailing {
+		if had {
 			res.Changes[k.UserID] = append(res.Changes[k.UserID],
 				notifyChange{Event: k.Event, Subject: k.Subject, Name: name, To: state, BatteryMv: mv, At: in.Now})
 		}
@@ -319,27 +309,20 @@ func evaluateNotifications(in notifyInput) notifyResult {
 		if !ok {
 			continue
 		}
-		mailing = p.Enabled
 		for _, pk := range watched[p.UserID] {
 			n, known := in.Nodes[pk]
 			name := nodeLabel(n, known, pk)
 			if p.Has(users.NotifyNodeOffline) && !in.IngestStale {
 				k := users.NotifyKey{UserID: p.UserID, Event: users.NotifyNodeOffline, Subject: pk}
 				state := nodeOnlineState(pk, n, known, prev[k], prevAt[k], &in)
-				before := len(res.Changes[p.UserID])
 				compare(k, name, state, nil)
-				if state == users.NotifyBad && len(res.Changes[p.UserID]) > before {
-					if seen, ok := in.SharedSeen[pk]; ok && seen.After(in.Heard[pk]) {
-						res.Changes[p.UserID][before].SharedSeen = seen
-					}
-				}
 			}
 			if p.Has(users.NotifyNodeBattery) && known && n.BatteryMv != nil {
 				k := users.NotifyKey{UserID: p.UserID, Event: users.NotifyNodeBattery, Subject: pk}
 				compare(k, name, batteryState(*n.BatteryMv, in.LowMv, prev[k]), n.BatteryMv)
 			}
 			if p.Has(users.NotifyNodeExternal) && in.External != nil {
-				evalExternal(&res, prev, extBad[p.UserID][pk], in.External.Alerts[pk], p.UserID, pk, name, mailing, in.Now)
+				evalExternal(&res, prev, extBad[p.UserID][pk], in.External.Alerts[pk], p.UserID, pk, name, in.Now)
 			}
 		}
 		if p.Has(users.NotifyObserverOfflineOwn) && !p.Has(users.NotifyObserverOffline) && !in.IngestStale {
@@ -370,7 +353,7 @@ func evaluateNotifications(in notifyInput) notifyResult {
 					continue
 				}
 				store(k, users.NotifyTold)
-				if baselined && mailing {
+				if baselined {
 					res.Changes[p.UserID] = append(res.Changes[p.UserID], notifyChange{Event: users.NotifyForeignNew, Subject: pk,
 						Name: nodeLabel(in.Nodes[pk], true, pk), To: users.NotifyTold, At: in.Now})
 				}

@@ -637,17 +637,7 @@ func TestContentTypeJSON(t *testing.T) {
 }
 
 func TestAllEndpointsReturn200(t *testing.T) {
-	srv, router := setupTestServer(t)
-	// #1011: ensure /api/analytics/distance returns 200 (not the
-	// lazy-build 202) by pre-warming the index.
-	srv.store.TriggerDistanceIndexBuild()
-	deadline := time.Now().Add(5 * time.Second)
-	for !srv.store.DistanceIndexBuilt() {
-		if time.Now().After(deadline) {
-			t.Fatal("distance index did not finish building within 5s")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	_, router := setupTestServer(t)
 	endpoints := []struct {
 		path   string
 		status int
@@ -1244,6 +1234,11 @@ func TestAnalyticsTopology(t *testing.T) {
 	if body["uniqueNodes"] == nil {
 		t.Error("expected uniqueNodes")
 	}
+	// The SNR on a transmission is the observer's reception of the last
+	// hop, unrelated to the path length, so "Hops vs SNR" measured nothing.
+	if _, ok := body["hopsVsSnr"]; ok {
+		t.Error("topology still reports hopsVsSnr")
+	}
 }
 
 func TestAnalyticsChannels(t *testing.T) {
@@ -1266,17 +1261,7 @@ func TestAnalyticsChannels(t *testing.T) {
 }
 
 func TestAnalyticsDistance(t *testing.T) {
-	srv, router := setupTestServer(t)
-	// #1011: lazy distance index — trigger build and wait for it
-	// before asserting 200 shape.
-	srv.store.TriggerDistanceIndexBuild()
-	deadline := time.Now().Add(5 * time.Second)
-	for !srv.store.DistanceIndexBuilt() {
-		if time.Now().After(deadline) {
-			t.Fatal("distance index did not finish building within 5s")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	_, router := setupTestServer(t)
 	req := httptest.NewRequest("GET", "/api/analytics/distance", nil)
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
@@ -2708,7 +2693,7 @@ func TestHashAnalyticsZeroHopAdvert(t *testing.T) {
 	store.WaitIndexesReady(5 * time.Second)
 
 	// Capture baseline from seed data (bypass cache via computeAnalyticsHashSizes)
-	baseline := store.computeAnalyticsHashSizes("", "")
+	baseline := store.computeAnalyticsHashSizes("", "", TimeWindow{})
 	baseTotal, _ := baseline["total"].(int)
 	baseDist, _ := baseline["distribution"].(map[string]int)
 	baseDist1 := baseDist["1"]
@@ -2734,7 +2719,7 @@ func TestHashAnalyticsZeroHopAdvert(t *testing.T) {
 	store.packets = append(store.packets, tx)
 	store.byPayloadType[4] = append(store.byPayloadType[4], tx)
 
-	result := store.computeAnalyticsHashSizes("", "")
+	result := store.computeAnalyticsHashSizes("", "", TimeWindow{})
 
 	// distributionByRepeaters should include the zero-hop advert's node
 	distByRepeaters, ok := result["distributionByRepeaters"].(map[string]int)
@@ -2839,13 +2824,14 @@ func TestInconsistentNodesExcludesCompanions(t *testing.T) {
 	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	payloadType := 4
 
-	// Create three nodes: repeater, room_server, companion — all with inconsistent hash sizes
+	// Create three nodes: repeater, room, companion — all with inconsistent hash sizes.
+	// "room" is the role the ingestor stores for a room server (advertRole).
 	nodes := []struct {
 		pk   string
 		role string
 	}{
 		{"aa11111111111111111111111111111111111111111111111111111111111111", "repeater"},
-		{"bb22222222222222222222222222222222222222222222222222222222222222", "room_server"},
+		{"bb22222222222222222222222222222222222222222222222222222222222222", "room"},
 		{"cc33333333333333333333333333333333333333333333333333333333333333", "companion"},
 	}
 
@@ -2896,7 +2882,7 @@ func TestInconsistentNodesExcludesCompanions(t *testing.T) {
 		}
 	}
 
-	// Repeater and room_server should be present
+	// Repeater and room should be present
 	roles := make(map[string]bool)
 	for _, item := range incon {
 		node := item.(map[string]interface{})
@@ -2905,8 +2891,8 @@ func TestInconsistentNodesExcludesCompanions(t *testing.T) {
 	if !roles["repeater"] {
 		t.Error("expected repeater in inconsistent_nodes")
 	}
-	if !roles["room_server"] {
-		t.Error("expected room_server in inconsistent_nodes")
+	if !roles["room"] {
+		t.Error("expected room in inconsistent_nodes")
 	}
 }
 
@@ -4339,12 +4325,24 @@ func TestHandleScopeStats(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
 	}
+	body := w.Body.Bytes()
 	var resp ScopeStatsResponse
-	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+	if err := json.Unmarshal(body, &resp); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
 	if resp.Window != "24h" {
 		t.Errorf("window = %q, want 24h", resp.Window)
+	}
+	// The Scoped card reads these keys by name: floods are h1, h3, h4_null
+	// (route 0) and h5_nt1 (route 1); h1 and h3 carry a scope.
+	var raw struct {
+		Summary map[string]json.Number `json:"summary"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("decode raw: %v", err)
+	}
+	if raw.Summary["floodTotal"] != "4" || raw.Summary["scopedFlood"] != "2" {
+		t.Errorf("summary floodTotal/scopedFlood = %q/%q, want 4/2", raw.Summary["floodTotal"], raw.Summary["scopedFlood"])
 	}
 	if resp.Summary.TransportTotal != 4 {
 		t.Errorf("transportTotal = %d, want 4", resp.Summary.TransportTotal)
@@ -4357,6 +4355,14 @@ func TestHandleScopeStats(t *testing.T) {
 	}
 	if resp.Summary.UnknownScope != 1 {
 		t.Errorf("unknownScope = %d, want 1", resp.Summary.UnknownScope)
+	}
+	// #2364: the summary adds up again.
+	if resp.Summary.Total != 6 {
+		t.Errorf("total = %d, want 6", resp.Summary.Total)
+	}
+	if resp.Summary.UnscopedTransport != 1 || resp.Summary.UnscopedFlood != 1 || resp.Summary.UnscopedDirect != 1 {
+		t.Errorf("unscoped split = %d/%d/%d, want 1/1/1",
+			resp.Summary.UnscopedTransport, resp.Summary.UnscopedFlood, resp.Summary.UnscopedDirect)
 	}
 	if len(resp.ByRegion) != 1 || resp.ByRegion[0].Name != "#belgium" || resp.ByRegion[0].Count != 2 {
 		t.Errorf("byRegion = %v, want [{#belgium 2}]", resp.ByRegion)

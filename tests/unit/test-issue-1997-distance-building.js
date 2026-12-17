@@ -17,6 +17,7 @@
  */
 'use strict';
 const fs = require('fs');
+const { loadApiBase } = require('./api-base-sandbox');
 const path = require('path');
 const vm = require('vm');
 const assert = require('assert');
@@ -57,9 +58,11 @@ function loadAnalyticsHelpers() {
     setTimeout, clearTimeout, setInterval, clearInterval,
     requestAnimationFrame: () => 0,
     cancelAnimationFrame: () => {},
+    formatDistance: (km) => km + " km",
   };
   sandbox.window = sandbox;
   vm.createContext(sandbox);
+  loadApiBase(sandbox);
   vm.runInContext(fs.readFileSync(path.join(REPO_ROOT, 'public/analytics.js'), 'utf8'), sandbox);
   return sandbox;
 }
@@ -83,6 +86,11 @@ test('a real payload is not treated as building', () => {
   assert.strictEqual(a._distanceIsBuilding({}), false);
   assert.strictEqual(a._distanceIsBuilding(null), false);
   assert.strictEqual(a._distanceIsBuilding(undefined), false);
+});
+
+test('the distance-over-time line says what it spans, in the chosen unit', () => {
+  const note = a._distOverTimeNote([{ hour: '2026-12-01T05', avg: 12 }, { hour: '2026-12-01T06', avg: 8 }, { hour: '2026-12-02T09', avg: 30 }]);
+  assert.strictEqual(note, 'Hourly average, between 8 km and 30 km, from 2026-12-01 05:00 to 2026-12-02 09:00 UTC.');
 });
 
 test('a body carrying both a status and a summary is data, not a placeholder', () => {
@@ -147,6 +155,7 @@ function loadApi(responses) {
   };
   sandbox.window = sandbox;
   vm.createContext(sandbox);
+  loadApiBase(sandbox);
   vm.runInContext(fs.readFileSync(path.join(REPO_ROOT, 'public/app.js'), 'utf8'), sandbox);
   return { sandbox, calls };
 }

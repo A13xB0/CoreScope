@@ -88,6 +88,7 @@ function loadInCtx(ctx, file) {
 }
 
 const ctx = makeSandbox();
+require('./api-base-sandbox').loadApiBase(ctx);
 loadInCtx(ctx, REPO_ROOT + '/public/roles.js');
 loadInCtx(ctx, REPO_ROOT + '/public/app.js');
 loadInCtx(ctx, REPO_ROOT + '/public/node-battery.js');

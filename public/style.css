@@ -265,6 +265,9 @@
   /* Green status words in the admin/user tables: green-700 is 4.48:1 on the
      row-hover tint #eef2ff, green-800 is 6.4:1 there. Dark keeps the bright hue. */
   --status-green-tint-text: var(--palette-green-800, #166534);
+  /* Channel badge of a static build (beta-ui.js): amber, 6.85:1 white on yellow-800. */
+  --beta-badge-bg: var(--palette-yellow-800, #854d0e);
+  --beta-badge-text: #ffffff;
   /* Text-only yellow/red for surfaces that print status words on light cards
      (user-management chips): yellow-800 #854d0e is 6.85:1 on #fff and 6.13:1 on the row-hover tint #eef2ff (yellow-700 #a16207 was 4.4:1 there); red-700 #b91c1c
      is 6.47:1 on #fff. Dark theme keeps the bright hues, like green-text. */
@@ -277,12 +280,29 @@
   --status-amber: #f59e0b;
   --status-amber-light: #fef3c7;
   --status-amber-text: #92400e;
+  /* Planner Coverage tab: Users layer orange (10-25%) to green (>=75%), <10%
+     unpainted; Repeaters layer blocked (dots only), slightly blocked, line of
+     sight on the status red, amber and green hues. */
+  --pl-cov-user-2: var(--palette-amber-600);
+  --pl-cov-user-3: var(--palette-amber-400);
+  --pl-cov-user-4: var(--palette-green-400);
+  --pl-cov-user-5: var(--palette-green-600);
+  --pl-cov-rep-1: var(--status-red);
+  --pl-cov-rep-2: var(--status-amber);
+  --pl-cov-rep-3: var(--status-green);
+  --pl-cov-opacity: 0.5;
+  --pl-cov-opacity-outdated: 0.2;
   /* #1719 — `--skew-badge-no-clock-bg` carries the muted "no clock data"
      badge background (was --text-muted which renders #d1d5db in dark
      theme → #fff text = 1.47:1, BLOCKER × 137 on clock-health). Pinned
      to palette-gray-600 (#4b5563) so #fff text reads 7.56:1 on both
      themes (light: 7.56:1, dark: 7.56:1). */
   --skew-badge-no-clock-bg: var(--palette-gray-600, #4b5563);
+  /* Absurd clocks (> 30d): #fff on --status-purple is 3.95:1, so the badge
+     uses purple-700 (#fff 6.98:1) and the count text a purple that reads
+     on the page (light 6.98:1 on #fff, dark 7.14:1 on #0f0f23). */
+  --skew-badge-absurd-bg: #7e22ce;
+  --skew-absurd-text: #7e22ce;
   /* #1648 M6 (M4 CDP carry-forward): named token for the neutral/info
      accent used as the unrolled-route hop fallback color (was #3b82f6
      baked in route-render.js). Themes via dark-mode block below. */
@@ -403,8 +423,11 @@
     /* #1996: dark already passes at 6.48:1 — keep the bright hue. */
     --sa-chip-observed-fg: #22c55e;
     --status-green-tint-text: #22c55e;
+    --beta-badge-bg: #eab308;
+    --beta-badge-text: #1c1917;
     /* #1719 — keep --skew-badge-no-clock-bg dark enough for #fff text. */
     --skew-badge-no-clock-bg: var(--palette-gray-600, #4b5563);
+    --skew-absurd-text: #c084fc;
     --status-yellow-text: #eab308;
     --status-red-text: var(--palette-red-400, #f87171);
     --status-yellow: #eab308;
@@ -414,6 +437,15 @@
     --status-amber: #f59e0b;
     --status-amber-light: #422006;
     --status-amber-text: #fcd34d;
+    --pl-cov-user-2: var(--palette-amber-500);
+    --pl-cov-user-3: var(--palette-amber-300);
+    --pl-cov-user-4: var(--palette-green-300);
+    --pl-cov-user-5: var(--palette-green-500);
+    --pl-cov-rep-1: var(--status-red);
+    --pl-cov-rep-2: var(--status-amber);
+    --pl-cov-rep-3: var(--palette-green-300);
+    --pl-cov-opacity: 0.55;
+    --pl-cov-opacity-outdated: 0.25;
     --path-inspector-speculative: #f59e0b;
     /* #1715 — dark-theme role swatch overrides. Light values (palette-700)
      * fail 4.5:1 on the dark analytics card-bg #1a1a2e (e.g. #dc2626 →
@@ -473,7 +505,10 @@
   /* #1996: dark already passes at 6.48:1 — keep the bright hue. */
   --sa-chip-observed-fg: #22c55e;
   --status-green-tint-text: #22c55e;
+  --beta-badge-bg: #eab308;
+  --beta-badge-text: #1c1917;
   --skew-badge-no-clock-bg: var(--palette-gray-600, #4b5563);
+  --skew-absurd-text: #c084fc;
   --status-yellow-text: #eab308;
   --status-red-text: var(--palette-red-400, #f87171);
   --status-yellow: #eab308;
@@ -483,6 +518,15 @@
   --status-amber: #f59e0b;
   --status-amber-light: #422006;
   --status-amber-text: #fcd34d;
+  --pl-cov-user-2: var(--palette-amber-500);
+  --pl-cov-user-3: var(--palette-amber-300);
+  --pl-cov-user-4: var(--palette-green-300);
+  --pl-cov-user-5: var(--palette-green-500);
+  --pl-cov-rep-1: var(--status-red);
+  --pl-cov-rep-2: var(--status-amber);
+  --pl-cov-rep-3: var(--palette-green-300);
+  --pl-cov-opacity: 0.55;
+  --pl-cov-opacity-outdated: 0.25;
   --status-info: #60a5fa;
   /* #1715 — dark-theme role swatch overrides (mirrors the media-query
    * block above). Palette-400/500 shades clear WCAG AA on #1a1a2e. */
@@ -781,6 +825,12 @@ input[type="radio"] {
 /* #1403: removed overflow:hidden — was clipping flex children offscreen (vertical) AND clipping the More dropdown contents. The original purpose was to prevent horizontal overflow during Priority+ measurement (#1066) — that purpose is served by .top-nav itself which still has overflow:hidden. */
 .nav-left { display: flex; align-items: center; gap: var(--space-lg); min-width: 0; flex-shrink: 1; }
 .nav-brand { display: flex; align-items: center; gap: var(--space-sm); text-decoration: none; color: var(--nav-text); font-weight: 700; font-size: var(--fs-md); }
+/* Static builds only (beta-ui.js): channel badge and classic link after the brand. */
+.cs-channel-wrap { display: inline-flex; align-items: center; gap: 6px; margin-right: var(--space-sm); flex-shrink: 0; }
+.cs-channel-badge { background: var(--beta-badge-bg); color: var(--beta-badge-text); border-radius: 999px; padding: 2px 8px; font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; text-decoration: none; }
+.cs-channel-badge:hover, .cs-channel-badge:focus-visible { filter: brightness(1.1); }
+.cs-classic-nav-link { color: var(--nav-text-muted); font-size: 12px; text-decoration: underline; }
+.cs-classic-only { color: var(--text-muted); font-size: 13px; }
 .brand-icon { font-size: 20px; }
 /* #1450 — split .brand-logo by element type:
    - Inline default wordmark (<svg>) keeps the 125x36 pin tuned to its
@@ -1396,7 +1446,7 @@ img.brand-logo {
  * corrupted overflow under last-writer-wins races. */
 body.scroll-locked { overflow: hidden; }
 .slide-over-backdrop {
-  position: fixed; inset: 0; z-index: 1000;
+  position: fixed; inset: 0; z-index: var(--z-modal-backdrop);
   background: rgba(0, 0, 0, 0.5);
   cursor: pointer;
 }
@@ -1404,7 +1454,7 @@ body.scroll-locked { overflow: hidden; }
 .slide-over-panel {
   position: fixed; top: 0; right: 0; bottom: 0;
   width: min(480px, 90vw);
-  z-index: 1001;
+  z-index: var(--z-modal);
   background: var(--detail-bg, var(--card-bg, #1f2937));
   color: var(--text, inherit);
   border-left: 1px solid var(--border);
@@ -1804,6 +1854,9 @@ body.scroll-locked { overflow: hidden; }
 .mc-section { margin-bottom: 10px; }
 .mc-label { font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .3px; color: var(--text-muted); margin-bottom: 4px; }
 .mc-section label { display: block; padding: 2px 0; cursor: pointer; }
+/* Role legend glyph: the marker SVG from makeRoleMarkerSVG (roles.js), so the
+ * legend shows the same shape as the map. */
+.role-shape-glyph { display: inline-block; line-height: 0; vertical-align: middle; }
 .mc-section select { width: 100%; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
 .mc-jumps { display: flex; flex-wrap: wrap; gap: 4px; }
 .mc-jump-btn {
@@ -2048,8 +2101,10 @@ button.ch-item:hover .ch-icon-btn { opacity: 1; }
 }
 .nodes-counts { display: flex; gap: 8px; flex-shrink: 0; }
 .nodes-export-btn { flex-shrink: 0; white-space: nowrap; }
+/* inline-flex centres the text when the touch rule raises the pill to 44px (#2509). */
 .node-count-pill {
-  display: inline-block; padding: 3px 10px; border-radius: 12px;
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 3px 10px; border-radius: 12px;
   font-size: 12px; font-weight: 600; color: #fff; white-space: nowrap;
 }
 .nodes-tabs-bar {
@@ -2064,7 +2119,9 @@ button.ch-item:hover .ch-icon-btn { opacity: 1; }
 }
 .node-tab:hover { color: var(--text); }
 .node-tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
-.nodes-filters { display: flex; gap: 8px; align-items: center; }
+/* Wraps when the row is wider than the list pane (#2508): the selects move
+   to the next line instead of running past the edge. */
+.nodes-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .nodes-filters select {
   padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px;
   font-size: 13px; background: var(--input-bg); color: var(--text); font-family: var(--font);
@@ -2075,6 +2132,14 @@ button.ch-item:hover .ch-icon-btn { opacity: 1; }
 .node-detail { padding: 4px 0; }
 .node-detail-name { font-size: 20px; font-weight: 700; margin: 12px 0 4px; }
 .node-detail-role { margin-bottom: 12px; }
+.node-quick-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.node-quick-actions .btn-primary {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 12px; padding: 4px 10px; text-decoration: none;
+}
+@media (pointer: coarse) {
+  .node-quick-actions .btn-primary { min-height: 44px; min-width: 44px; }
+}
 .node-detail-section {
   background: var(--card-bg); border: 1px solid var(--border);
   border-radius: 8px; padding: 12px; margin-bottom: 8px;
@@ -2494,18 +2559,30 @@ button.ch-item:hover .ch-icon-btn { opacity: 1; }
 
   /* #1224 Channels mobile UX: compact header, dominant channel name,
      icon-only row actions, smaller empty state. */
+  /* No max-height here: on touch devices the region pills (44px) and
+     + Add (48px) touch-target minimums can't fit a 56px cap, and the
+     wrapped rows overflowed onto the channel list. Instead: title + Add
+     on row 1, region pills on a full-width, sideways-scrolling row 2. */
   .ch-sidebar-header {
     padding: 6px 10px; gap: 6px;
-    max-height: 56px;
+    flex-wrap: wrap;
   }
-  .ch-sidebar-title { font-size: 14px; }
+  .ch-sidebar-title { font-size: 14px; flex: 1 1 auto; order: 1; }
   .ch-sidebar-title .ch-icon { font-size: 16px; }
-  .ch-add-channel-btn { padding: 4px 8px; font-size: 12px; }
+  .ch-add-channel-btn { padding: 4px 8px; font-size: 12px; flex: 0 0 auto; order: 2; }
   .ch-analytics-link { padding: 3px 7px; font-size: 13px; }
   /* Region filter shows just its compact pills/dropdown trigger in the header. */
-  .ch-header-region .region-filter-bar { padding: 0; gap: 4px; }
-  .ch-header-region .region-pill { padding: 2px 6px; font-size: 11px; }
-  .ch-header-region .region-dropdown-trigger { padding: 3px 6px; font-size: 11px; }
+  .ch-header-region {
+    order: 3; flex: 1 0 100%; min-width: 0;
+    overflow-x: auto; scrollbar-width: none;
+  }
+  .ch-header-region::-webkit-scrollbar { display: none; }
+  /* Dropdown mode (>4 regions): the menu is position:absolute below its
+     trigger, so the row must not clip it. A single trigger never needs
+     to scroll sideways anyway. */
+  .ch-header-region:has(.region-dropdown-wrap) { overflow: visible; }
+  .ch-header-region:empty { display: none; }
+  .ch-header-region .region-filter-bar { padding: 0; gap: 4px; flex-wrap: nowrap; }
 
   /* Keep legacy channel rows compact without reducing the shared hit area.
      The mobile chat-app renderer uses rows without inline action icons. */
@@ -2580,6 +2657,12 @@ button.ch-item:hover .ch-icon-btn { opacity: 1; }
   .nodes-tabs-bar { flex-direction: column; }
   .nodes-counts { flex-wrap: wrap; }
   .node-count-pill { font-size: 11px; padding: 2px 8px; }
+  /* Status buttons get their own line; the selects share the next (#2508).
+     flex-start: when the tabs above are wider than the pane, the column's
+     line is too, and centring would push the row past the right edge. */
+  .nodes-filters { width: 100%; min-width: 0; align-self: flex-start; }
+  .nodes-filters > .filter-group { flex: 1 1 100%; }
+  .nodes-filters > select { flex: 1 1 140px; min-width: 0; }
 
   /* Traces */
   .trace-summary { flex-direction: column; }
@@ -2730,6 +2813,50 @@ button.ch-item:hover .ch-icon-btn { opacity: 1; }
 }
 .mc-route-trust-message-detail { color: var(--text-muted); }
 
+/* An expanded layer picker stacks above the other map corners: Leaflet gives
+ * every corner the same z-index, so a later corner (e.g. the ducting legend
+ * bottom-left) would otherwise cover a long picker list. */
+.leaflet-top:has(.leaflet-control-layers-expanded),
+.leaflet-bottom:has(.leaflet-control-layers-expanded) {
+  z-index: 1001;
+}
+
+/* Compact tile credit for small maps (MC_addAttribution, #2441): a collapsed
+ * info button that opens the credit line. */
+.leaflet-container .leaflet-control-attribution.mc-attr-compact {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: min(320px, calc(100vw - 32px));
+  padding: 0;
+  background: color-mix(in srgb, var(--surface-1) 92%, transparent);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.mc-attr-compact .mc-attr-toggle {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.mc-attr-compact .mc-attr-toggle:hover { background: var(--surface-2); }
+.mc-attr-compact .mc-attr-text { padding: 4px 8px 4px 0; overflow-wrap: anywhere; }
+.mc-attr-compact .mc-attr-text[hidden] { display: none; }
+.mc-attr-compact a { color: var(--accent-strong); }
+@media (pointer: coarse) {
+  .mc-attr-compact .mc-attr-toggle { width: 32px; height: 32px; }
+}
+
 /* For Leaflet layer control */
 .leaflet-control-layers,
 .leaflet-control-layers-expanded {
@@ -2739,6 +2866,20 @@ button.ch-item:hover .ch-icon-btn { opacity: 1; }
 }
 .leaflet-control-layers-separator {
   border-top-color: var(--border) !important;
+}
+/* Tile picker category groups (map-tile-providers.js _decorateControl) */
+.leaflet-control-layers .mc-tile-group {
+  border: 0;
+  margin: 8px 0 0;
+  padding: 0;
+  min-width: 0;
+}
+.leaflet-control-layers .mc-tile-group-heading {
+  padding: 0;
+  margin: 0 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
 }
 [data-theme="dark"] .leaflet-control-layers-toggle {
   filter: invert(1);
@@ -2754,6 +2895,12 @@ button.ch-item:hover .ch-icon-btn { opacity: 1; }
   height: 44px !important;
   line-height: 44px !important;
   font-size: 20px !important;
+}
+/* No blur without a GPU (see html.cs-software-render in live.css). Matrix
+   mode keeps its own opaque button colours. */
+html.cs-software-render .leaflet-control-zoom a { backdrop-filter: none; }
+html.cs-software-render .leaflet-container:not(.matrix-theme) .leaflet-control-zoom a:not(:hover) {
+  background: var(--surface-1) !important;
 }
 .leaflet-control-zoom a:hover {
   background: rgba(59, 130, 246, 0.2) !important;
@@ -2891,6 +3038,7 @@ button.ch-item.ch-item-encrypted .ch-badge { filter: grayscale(0.6); }
 .node-activity-time { color: var(--text-muted); white-space: nowrap; min-width: 70px; font-size: 12px; }
 
 /* Analytics page */
+.ng-filters select { font-size: 12px; padding: 2px 4px; }
 .analytics-page { padding: 16px 24px; max-width: 1600px; margin: 0 auto; }
 .analytics-header { margin-bottom: 20px; }
 .analytics-header h2 { margin: 0 0 4px; }
@@ -2983,6 +3131,7 @@ button.ch-item.ch-item-encrypted .ch-badge { filter: grayscale(0.6); }
 .badge-hash-2 { background: var(--palette-green-700, #15803d); color: var(--palette-gray-50, #f9fafb); }
 .badge-success { background: var(--palette-green-700, #15803d); color: var(--palette-gray-50, #f9fafb); }
 .badge-danger { background: var(--palette-red-700, #b91c1c); color: var(--palette-gray-50, #f9fafb); }
+.malformed-banner { background: var(--palette-red-700, #b91c1c); color: var(--palette-gray-50, #f9fafb); padding: 8px 12px; border-radius: 4px; margin-bottom: 8px; font-weight: 600; }
 .badge-hash-3 { background: var(--palette-blue-700, #1d4ed8); color: var(--palette-gray-50, #f9fafb); }
 .timeline-legend { display: flex; gap: 16px; justify-content: center; margin-top: 8px; font-size: 12px; }
 .legend-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
@@ -3003,6 +3152,10 @@ button.ch-item.ch-item-encrypted .ch-badge { filter: grayscale(0.6); }
 .tab-btn:hover { background: var(--hover-bg, rgba(0,0,0,.04)); }
 /* #1668 M2 — active tab was #fff on --accent (2.75:1 BLOCKER). */
 .tab-btn.active { background: var(--accent-strong); color: var(--text-on-accent); border-color: var(--accent-strong); }
+/* Section tabs of #/admin and #/account (page-tabs.js): links styled as .tab-btn, 48px touch targets. */
+.page-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; }
+.page-tabs .tab-btn { display: inline-flex; align-items: center; min-height: 48px; text-decoration: none; box-sizing: border-box; }
+@media (pointer: fine) { .page-tabs .tab-btn { min-height: 36px; } }
 .stats-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 240px)); gap: 12px; margin-bottom: 16px; }
 .stat-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 14px; text-align: center; }
 .stat-value { font-size: 24px; font-weight: 700; color: var(--text); }
@@ -3152,9 +3305,8 @@ button.ch-item.ch-item-encrypted .ch-badge { filter: grayscale(0.6); }
 
 /* Ambiguous hop indicator */
 .hop-ambiguous { border-bottom: 1px dashed var(--status-yellow, #f59e0b); }
-/* Unlisted hop: no known node with its prefix fits that point in the path */
+/* A hop without a certain node shows its prefix */
 .hop-unlisted { font-family: var(--mono); color: var(--text-muted); }
-.hop-nogps { font-size: 0.85em; color: var(--text-muted); }
 .hop-warn { font-size: 0.7em; margin-left: 2px; vertical-align: super; color: var(--status-yellow, #f59e0b); }
 .hop-conflict-btn { background: var(--status-yellow, #f59e0b); color: #000; border: none; border-radius: 4px; font-size: 11px;
   font-weight: 700; padding: 1px 5px; cursor: pointer; vertical-align: middle; margin-left: 3px; line-height: 1.2; }
@@ -3167,12 +3319,6 @@ button.ch-item.ch-item-encrypted .ch-badge { filter: grayscale(0.6); }
 .hop-group .hop-conflict-btn,
 .hop-group .hop-unreliable-btn { margin-left: 2px; }
 
-/* One indicator for a whole path, used by the packets list. The detail pane
-   keeps a badge per hop, because that is where the candidates get read. */
-.hop-path-warn { display: inline-flex; align-items: center; gap: 2px; margin-right: 4px; flex: 0 0 auto;
-  background: var(--status-yellow, #f59e0b); color: #000; border-radius: 4px;
-  font-size: 11px; font-weight: 700; padding: 1px 5px; line-height: 1.2;
-  vertical-align: middle; white-space: nowrap; }
 .hop-conflict-popover { position: absolute; z-index: var(--z-popover); background: var(--surface-1); border: 1px solid var(--border);
   border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.25); width: 260px; max-height: 300px; overflow-y: auto; }
 .hop-conflict-header { padding: 10px 12px; font-size: 12px; font-weight: 700; border-bottom: 1px solid var(--border);
@@ -3193,20 +3339,14 @@ button.ch-item.ch-item-encrypted .ch-badge { filter: grayscale(0.6); }
 .hop-unreliable { font-style: italic; }
 .hop-unreliable-btn { background: none; border: none; color: var(--status-yellow, #f59e0b); font-size: 13px;
   cursor: help; vertical-align: middle; margin-left: 2px; padding: 0 2px; line-height: 1; }
-.hop-global-fallback { border-bottom: 1px dashed var(--status-red); }
 .hop-current {
   display: inline-block;
   padding: 0 4px;
-  /* Outline preserves the shared renderer's dashed ambiguity border. */
   outline: 1px solid var(--link-color);
   border-radius: 4px;
   font-weight: 700 !important;
   color: var(--link-color) !important;
 }
-
-/* Self-loop subpath rows */
-.subpath-selfloop { opacity: 0.6; }
-.subpath-selfloop td:first-child::after { content: ''; }
 
 /* Hop prefix in subpath routes */
 .hop-prefix { color: var(--text-muted); font-size: 0.8em; }
@@ -3370,7 +3510,6 @@ tr[data-hops]:hover { background: rgba(59,130,246,0.1); }
 /* #206 — Analytics/Compare tables scroll wrappers on mobile */
 .analytics-table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .analytics-table-scroll .analytics-table,
-.analytics-table-scroll .analytics-peer-table,
 .analytics-table-scroll .compare-table { min-width: 480px; }
 @media (max-width: 640px) {
   .spark-bar { min-width: 60px; width: auto; }
@@ -3487,7 +3626,7 @@ tr[data-hops]:hover { background: rgba(59,130,246,0.1); }
      keeps the side-by-side flex layout untouched. */
   .node-top-row { position: relative; }
   .node-top-row .node-map-wrap { flex: 1 1 100%; }
-  .node-top-row .node-qr-wrap {
+  .node-top-row .node-map-wrap + .node-qr-wrap {
     position: absolute;
     bottom: 8px;
     right: 8px;
@@ -3502,11 +3641,11 @@ tr[data-hops]:hover { background: rgba(59,130,246,0.1); }
     line-height: 0;
     margin: 0;
   }
-  .node-top-row .node-qr-wrap .node-qr svg { max-width: 72px; height: auto; }
+  .node-top-row .node-map-wrap + .node-qr-wrap .node-qr svg { max-width: 72px; height: auto; }
   /* Hide the redundant pubkey caption inside the overlay QR — it's already
      shown in the card above and would push the overlay too large. */
-  .node-top-row .node-qr-wrap .mono { display: none; }
-  [data-theme="dark"] .node-top-row .node-qr-wrap {
+  .node-top-row .node-map-wrap + .node-qr-wrap .mono { display: none; }
+  [data-theme="dark"] .node-top-row .node-map-wrap + .node-qr-wrap {
     background: var(--card-bg-translucent-dark, rgba(255, 255, 255, 0.4));
   }
 }
@@ -3522,6 +3661,28 @@ tr[data-hops]:hover { background: rgba(59,130,246,0.1); }
 }
 
 .meshcore-marker { background: none !important; border: none !important; }
+.map-foreign-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-left: 3px;
+  border-radius: 2px;
+  background: var(--card-bg);
+  color: var(--warning);
+  font-size: 14px;
+  vertical-align: middle;
+}
+/* Keep the observer star at the top right unobscured in dot mode. */
+.meshcore-marker:not(.meshcore-label-marker) .map-foreign-indicator {
+  position: absolute;
+  right: -7px;
+  bottom: -7px;
+  margin-left: 0;
+}
+/* Preserve the compact popup width so the note stays clear of mobile controls. */
+.map-foreign-notice { max-width: 200px; margin: 6px 0; color: var(--warning); font-size: 12px; }
 .marker-stale { opacity: 0.7; filter: grayscale(90%) brightness(0.8); }
 .last-seen-active { color: var(--status-green); }
 .last-seen-stale { color: var(--text-muted); }
@@ -3575,10 +3736,31 @@ tr[data-hops]:hover { background: rgba(59,130,246,0.1); }
 .analytics-time-range button { padding: 4px 12px; border-radius: 4px; border: 1px solid var(--border); background: var(--card-bg); color: var(--text); cursor: pointer; font-size: 12px; }
 /* .analytics-time-range button.active — #1719 round-1 polish: bg/color
    consolidated into the .btn-active-accent rule. */
-.analytics-peer-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.analytics-peer-table th { text-align: left; padding: 6px 8px; border-bottom: 2px solid var(--border); color: var(--text-muted); font-size: 11px; text-transform: uppercase; }
-.analytics-peer-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); }
-.analytics-peer-table tr:hover td { background: var(--card-bg); }
+.na-heard-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.na-heard-table th { text-align: left; padding: 6px 8px; border-bottom: 2px solid var(--border); color: var(--text-muted); font-size: 11px; font-weight: normal; }
+.na-heard-table td { padding: 5px 8px; border-bottom: 1px solid var(--border); }
+.na-heard-table .num { text-align: right; white-space: nowrap; }
+.na-heard-strip-cell { width: 45%; min-width: 120px; }
+.na-heard-strip { position: relative; height: 12px; background: var(--border); border-radius: 6px; }
+.na-heard-zero { position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--text-muted); }
+.na-heard-range { position: absolute; top: 3px; height: 6px; background: var(--text-muted); opacity: .45; border-radius: 3px; }
+.na-heard-dot { position: absolute; top: 1px; width: 10px; height: 10px; margin-left: -5px; border-radius: 50%; background: var(--text-muted); }
+.na-heard-dot.na-heard-good { background: var(--status-green); }
+.na-heard-dot.na-heard-fair { background: var(--status-yellow); }
+.na-heard-dot.na-heard-weak { background: var(--status-red); }
+.na-heard-empty { padding: 12px 0; color: var(--text-muted); font-size: 12px; }
+.na-heard-showall { margin-top: 6px; font-size: 12px; }
+.na-heard-mobile { margin-top: 10px; font-size: 13px; }
+.na-heard-mobile summary { cursor: pointer; }
+.na-heard-mobile-row { padding: 6px 0; }
+.na-snr { margin-top: var(--space-sm); }
+.na-snr h5 { margin-bottom: 4px; font-size: 13px; }
+.na-snr table { width: 100%; max-width: 42rem; border-spacing: 0 2px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.na-snr th { text-align: left; }
+.na-snr th[scope="row"] { width: 9rem; font-weight: normal; }
+.na-snr th:last-child { text-align: right; }
+.na-snr-count { display: grid; grid-template-columns: minmax(0, 1fr) 3ch; align-items: center; gap: .5rem; text-align: right; }
+.na-snr-count span { height: .65em; background: var(--accent); }
 @media (max-width: 768px) { .analytics-stats { grid-template-columns: repeat(2, 1fr); } }
 @media (max-width: 480px) { .analytics-stats { grid-template-columns: 1fr; } }
 
@@ -3976,14 +4158,7 @@ button.region-pill-active:hover { opacity: 0.85; color: var(--text-on-accent); }
  * diff-strip (Tufte's "show the data") makes the asymmetry
  * legible at a glance; the textual cards are demoted to subtext.
  */
-.compare-page { padding: var(--space-md); max-width: 1200px; margin: 0 auto;
-  /* #1646 mobile: reserve space below the floating bottom-nav at ≤768px.
-   * --bottom-nav-reserve is 0px on desktop, 56px + safe-area on mobile,
-   * so this rule is a no-op for desktop and adds the exact clearance
-   * needed on phones — the Shared-Types pill row + tabs were getting
-   * eaten by the nav. (Tufte: don't reserve space we don't need.) */
-  padding-bottom: calc(var(--space-md) + var(--bottom-nav-reserve, 0px));
-}
+.compare-page { padding: var(--space-md); max-width: 1200px; margin: 0 auto; }
 .compare-page .page-header {
   display: flex; align-items: center; justify-content: flex-start;
   gap: var(--space-sm); margin-bottom: var(--space-sm);
@@ -4315,10 +4490,13 @@ button.region-pill-active:hover { opacity: 0.85; color: var(--text-on-accent); }
 .observers-page .page-header h2 { font-size: var(--fs-lg); margin: 0 var(--space-sm) 0 0; }
 .observers-page .page-header .obs-refresh-spacer { margin-left: auto; }
 
+/* Empty datasets leave canvases at their native size without Chart.js. */
+.observer-detail-page .obs-charts canvas { max-width: 100%; }
+
 /* Observer-detail header: the Compare-with picker + Compare button
  * should sit together visually. Reuses the same .btn-secondary. */
 .observer-detail-page .compare-with-group {
-  display: inline-flex; align-items: stretch; gap: 0;
+  display: inline-flex; align-items: stretch; gap: 0; max-width: 100%;
   border: 1px solid var(--border); border-radius: var(--radius-sm);
   background: var(--surface-1); overflow: hidden;
 }
@@ -4326,7 +4504,7 @@ button.region-pill-active:hover { opacity: 0.85; color: var(--text-on-accent); }
   border: none; background: transparent; color: var(--text);
   font-size: var(--fs-sm); padding: 6px 10px;
   border-right: 1px solid var(--border);
-  min-height: 0;
+  min-height: 0; min-width: 0;
 }
 .observer-detail-page .compare-with-group select.time-range-select:focus { outline: none; }
 .observer-detail-page .compare-with-group button[data-action="compare-with-go"] {
@@ -4552,6 +4730,16 @@ button.region-pill-active:hover { opacity: 0.85; color: var(--text-on-accent); }
 
 /* #630-1: Touch targets — minimum 44px on touch devices */
 @media (pointer: coarse) {
+  /* iPhone Safari zooms into small fields on focus. Keep the page's root
+     and inherited text sizes available when either is larger than 16px. */
+  #app :where(
+    select, textarea, input:not([type]), input[type="text"], input[type="search"],
+    input[type="email"], input[type="password"], input[type="tel"], input[type="url"],
+    input[type="number"], input[type="date"], input[type="time"],
+    input[type="datetime-local"], input[type="month"], input[type="week"]
+  ) {
+    font-size: max(16px, 1rem, 1em);
+  }
   .filter-bar .btn,
   .filter-group .btn,
   .tab-btn,
@@ -4640,7 +4828,7 @@ th.sort-active { color: var(--accent, #60a5fa); }
 .skew-badge--ok { background: var(--status-green); color: #fff; }
 .skew-badge--warning { background: var(--status-yellow); color: #000; }
 .skew-badge--critical { background: var(--status-orange); color: #fff; }
-.skew-badge--absurd { background: var(--status-purple); color: #fff; }
+.skew-badge--absurd { background: var(--skew-badge-absurd-bg); color: #fff; }
 .skew-badge--no_clock { background: var(--skew-badge-no-clock-bg); color: #fff; }
 .skew-badge--bimodal_clock { background: var(--status-amber-light); color: var(--status-amber-text); border: 1px solid var(--status-amber); }
 
@@ -4784,7 +4972,7 @@ th.sort-active { color: var(--accent, #60a5fa); }
  *
  * --mc-scope-observed means "carries scoped traffic, but never told us its
  * config", a weaker claim than 'full', so it reads as a lighter version of the
- * same colour rather than a different one. --mc-scope-no-flood does NOT derive:
+ * same colour rather than a different one. --mc-scope-empty does NOT derive:
  * every role colour is operator-customisable and the default --mc-role-room is
  * #009E73, a green, which put the rarest state in the same hue as 'full' on a
  * live instance. --mc-scope-none is a fixed neutral: absence of information is
@@ -4795,7 +4983,7 @@ body {
   --mc-scope-observed:    color-mix(in srgb, var(--mc-mb-confirmed) 55%, #ffffff);
   --mc-scope-no-unscoped: var(--mc-mb-suspected);
   --mc-scope-no-scopes:   var(--mc-mb-unknown);
-  --mc-scope-no-flood:    #B197FC;
+  --mc-scope-empty:       #B197FC;
   --mc-scope-none:        #9aa3ad;
 }
 
@@ -4891,11 +5079,11 @@ body[data-cb-preset="achromat"] {
   --mc-mb-unknown:     #595959;
   /* #2001 — the six scope states, spread across this preset's own luminance
      ramp. Four of them derive from the --mc-mb-* values above and would come
-     out at 70/50/35%, but the two literals (no-flood, none) do not derive and
+     out at 70/50/35%, but the two literals (empty, none) do not derive and
      landed at L 0.385 and L 0.361 next to full's 0.451: 1.15:1 and 1.06:1,
-     which on a monochrome preset is one colour. Ordered by how closed the
-     state is, so the ramp itself carries meaning: observed lightest, no-flood
-     darkest, no-data between observed and full.
+     which on a monochrome preset is one colour. Observed is lightest
+     and no-data sits between observed and full; empty takes the darkest
+     remaining slot.
 
      This does not make the six distinguishable. Six levels cannot be spread
      across a greyscale at 3:1 steps — the worst pair here is observed vs
@@ -4907,7 +5095,7 @@ body[data-cb-preset="achromat"] {
   --mc-scope-full:        #b3b3b3;
   --mc-scope-no-unscoped: #808080;
   --mc-scope-no-scopes:   #595959;
-  --mc-scope-no-flood:    #333333;
+  --mc-scope-empty:       #333333;
   --mc-scope-none:        #cfcfcf;
 }
 
@@ -5012,7 +5200,7 @@ body[data-cb-preset="achromat"] {
 .mc-mb-label.scope-observed    { border-left-color: var(--mc-scope-observed);    }
 .mc-mb-label.scope-no-unscoped { border-left-color: var(--mc-scope-no-unscoped); }
 .mc-mb-label.scope-no-scopes   { border-left-color: var(--mc-scope-no-scopes);   }
-.mc-mb-label.scope-no-flood    { border-left-color: var(--mc-scope-no-flood);    }
+.mc-mb-label.scope-empty       { border-left-color: var(--mc-scope-empty);       }
 .mc-mb-label.scope-none        { border-left-color: var(--mc-scope-none);        }
 /* #2001 — swatch inside a filter button: small enough to sit on the text
  * baseline without stretching the button, round so it does not read as a
@@ -5241,18 +5429,6 @@ td[data-filter-field] { cursor: context-menu; }
  * coordination with #1062 (gesture handlers / swipe-affordance section).
  * --------------------------------------------------------------------- */
 
-/* `pan-y` lets vertical scroll work everywhere; the drawer claims
- * horizontal swipes inside our viewport. iOS browser back-swipe (system
- * left-edge gesture) still works — it's at the OS layer, above the page.
- *
- * Mesh-Op review (PR #1184): scope this to wide viewports only. At
- * ≤768px the drawer is `display:none` (Option A), so this rule does
- * nothing useful and would block horizontal panning gestures the future
- * gesture system (#1185) might want to claim. */
-@media (min-width: 769px) {
-  body { touch-action: pan-y; }
-}
-
 .nav-drawer-backdrop {
   position: fixed;
   inset: 0;
@@ -5372,12 +5548,11 @@ td[data-filter-field] { cursor: context-menu; }
 /* === end #1064 ====================================================== */
 
 /* === #1062 Touch Gestures ============================================
- * Visual affordances for touch-gestures.js. CSS variables only — no
- * hardcoded colors. body owns vertical scroll natively (touch-action: pan-y);
- * the bottom-nav opts out so we manage horizontal swipes on it.
+ * The browser handles page pinch and vertical scrolling. Horizontal
+ * swipes belong to rows, the bottom navigation and the edge drawer.
  * ==================================================================== */
-body { touch-action: pan-y; }
-[data-bottom-nav] { touch-action: none; }
+body { touch-action: pan-y pinch-zoom; }
+[data-bottom-nav] { touch-action: pinch-zoom; }
 
 .row-swiping { transition: transform 180ms ease-out; }
 .row-action-overlay {
@@ -5624,6 +5799,290 @@ body { touch-action: pan-y; }
   --mc-route-legend-fg: #f1f5f9;
   --mc-route-legend-border: #94a3b8;
 }
+
+/* Tropospheric ducting overlay (map-ducting.js). The field colour bands:
+ * s1..s8 each colour the mean refractivity gradient over the lowest
+ * 1.5 km, from -44 N/km (s1), -48, -54, -58, -62, -70, -80 and -90 N/km (s8)
+ * down to the next stop (s8: -90 and beyond); weaker is transparent. Flat, no
+ * blending; hex or rgb() only (read by JS). alpha = field opacity, the same for every band. lora = dashed outline of cells where a duct
+ * may carry LoRa 868/915 MHz (lowest trapped frequency <= 868 MHz). edge =
+ * dotted line around the forecast area. cursor = the timeline's centre
+ * marker, now = its current-time line, hover = button hover wash, shadow =
+ * a moved (floating) panel's drop shadow. */
+:root {
+  --mc-duct-s1: #8e3fd0;
+  --mc-duct-s2: #3d5ee6;
+  --mc-duct-s3: #10a8d8;
+  --mc-duct-s4: #19b24a;
+  --mc-duct-s5: #e6d21a;
+  --mc-duct-s6: #f5900f;
+  --mc-duct-s7: #e3242b;
+  --mc-duct-s8: #f03cc8;
+  --mc-duct-alpha: 0.8;
+  --mc-duct-lora: #111827;
+  --mc-duct-edge: rgba(71, 85, 105, 0.85);
+  --mc-duct-cursor: #2563eb;
+  --mc-duct-now: #dc2626;
+  --mc-duct-hover: rgba(15, 23, 42, 0.08);
+  --mc-duct-shadow: rgba(15, 23, 42, 0.28);
+}
+[data-theme="dark"] {
+  --mc-duct-s1: #a557f0;
+  --mc-duct-s2: #5577ff;
+  --mc-duct-s3: #22c3f0;
+  --mc-duct-s4: #2fd35e;
+  --mc-duct-s5: #f5e33a;
+  --mc-duct-s6: #ff9d2a;
+  --mc-duct-s7: #ff3d3d;
+  --mc-duct-s8: #ff5ad8;
+  --mc-duct-alpha: 0.8;
+  --mc-duct-lora: #f8fafc;
+  --mc-duct-edge: rgba(148, 163, 184, 0.9);
+  --mc-duct-cursor: #60a5fa;
+  --mc-duct-now: #f87171;
+  --mc-duct-hover: rgba(241, 245, 249, 0.12);
+  --mc-duct-shadow: rgba(0, 0, 0, 0.55);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --mc-duct-s1: #a557f0;
+    --mc-duct-s2: #5577ff;
+    --mc-duct-s3: #22c3f0;
+    --mc-duct-s4: #2fd35e;
+    --mc-duct-s5: #f5e33a;
+    --mc-duct-s6: #ff9d2a;
+    --mc-duct-s7: #ff3d3d;
+    --mc-duct-s8: #ff5ad8;
+    --mc-duct-alpha: 0.8;
+    --mc-duct-lora: #f8fafc;
+    --mc-duct-edge: rgba(148, 163, 184, 0.9);
+    --mc-duct-cursor: #60a5fa;
+    --mc-duct-now: #f87171;
+    --mc-duct-hover: rgba(241, 245, 249, 0.12);
+    --mc-duct-shadow: rgba(0, 0, 0, 0.55);
+  }
+}
+.mc-duct-panel {
+  box-sizing: border-box;
+  /* Phones: just wide enough for a 200 px timeline strip beside 32 px
+   * step buttons; wider screens below. */
+  width: min(300px, calc(100vw - 80px));
+  background: var(--mc-route-legend-bg);
+  color: var(--mc-route-legend-fg);
+  border: 1px solid var(--mc-route-legend-border);
+  border-radius: 6px;
+  padding: 4px 8px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.mc-duct-panel [hidden] { display: none !important; }
+/* Moved: out of the Leaflet corner, inside the map container (left/top set
+ * by JS); just under the corners (1000), so the expanded layers picker and
+ * the zoom buttons stay on top. Two classes: .leaflet-control (relative,
+ * z 800) is as specific and loads later. */
+.mc-duct-panel.mc-duct-panel-floating {
+  position: absolute;
+  z-index: 999;
+  margin: 0 !important;
+  box-shadow: 0 4px 16px var(--mc-duct-shadow);
+}
+.mc-duct-head { display: flex; align-items: center; gap: 4px; margin: 0 -4px 4px; }
+.mc-duct-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mc-duct-drag,
+.mc-duct-reset,
+.mc-duct-collapse,
+.mc-duct-step,
+.mc-duct-now {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.mc-duct-reset,
+.mc-duct-step,
+.mc-duct-now { border-color: var(--mc-route-legend-border); }
+.mc-duct-now { font-weight: 600; }
+.mc-duct-drag:hover,
+.mc-duct-reset:hover,
+.mc-duct-collapse:hover,
+.mc-duct-step:hover:not(:disabled),
+.mc-duct-now:hover:not(:disabled) { background: var(--mc-duct-hover); }
+.mc-duct-step:disabled,
+.mc-duct-now:disabled { opacity: 0.4; cursor: default; }
+/* Grip: 2 x 3 dots. */
+.mc-duct-drag { padding: 0; cursor: grab; touch-action: none; }
+.mc-duct-panel-dragging .mc-duct-drag { cursor: grabbing; }
+.mc-duct-drag::before {
+  content: "";
+  width: 10px;
+  height: 16px;
+  background-image: radial-gradient(circle, currentColor 1.3px, transparent 1.7px);
+  background-size: 5px 5.33px;
+}
+/* Chevrons drawn with borders: up = collapse (expanded), down = expand. */
+.mc-duct-collapse { padding: 0; }
+.mc-duct-collapse::before,
+.mc-duct-step::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+}
+.mc-duct-collapse::before { transform: translateY(2px) rotate(-135deg); }
+.mc-duct-collapse[aria-expanded="false"]::before { transform: translateY(-2px) rotate(45deg); }
+.mc-duct-step { width: 28px; min-width: 28px; padding: 0; }
+.mc-duct-step-prev::before { transform: translateX(2px) rotate(135deg); }
+.mc-duct-step-next::before { transform: translateX(-2px) rotate(-45deg); }
+.mc-duct-time-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+/* One line: the "Forecast time:" prefix gives way (ellipsis), never the time. */
+.mc-duct-time-label { display: flex; flex: 1 1 auto; min-width: 0; font-weight: 600; white-space: nowrap; }
+.mc-duct-time-prefix { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.mc-duct-time-value { flex: none; }
+.mc-duct-time-head .mc-duct-now { height: 28px; padding: 0 8px; }
+/* Loading / being prepared / unavailable / out of date: in the part of the
+ * panel that collapse never hides. Wraps instead of widening the panel. */
+.mc-duct-status { margin: 0 0 4px; font-weight: 600; overflow-wrap: anywhere; }
+.mc-duct-tl-row { display: flex; align-items: stretch; gap: 4px; }
+.mc-duct-tl-row .mc-duct-step { height: auto; min-height: 32px; }
+.mc-duct-timeline-wrap { position: relative; flex: 1 1 auto; min-width: 0; }
+.mc-duct-timeline {
+  height: 48px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  scroll-behavior: auto;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  border: 1px solid var(--mc-route-legend-border);
+  border-radius: 4px;
+}
+.mc-duct-timeline::-webkit-scrollbar { display: none; }
+.mc-duct-timeline-dragging { cursor: grabbing; }
+.mc-duct-timeline[aria-disabled="true"] { cursor: default; opacity: 0.6; }
+/* Half the viewport of padding on each side (width set by JS), so the
+ * first and last time can sit under the centre: scrollLeft = x. */
+.mc-duct-timeline-track { box-sizing: content-box; height: 100%; padding: 0 50%; }
+.mc-duct-timeline-inner { position: relative; height: 100%; }
+.mc-duct-tick {
+  position: absolute;
+  bottom: 16px;
+  width: 1px;
+  height: 6px;
+  background: var(--mc-route-legend-fg);
+  opacity: 0.45;
+}
+.mc-duct-tick-major { height: 9px; opacity: 0.7; }
+.mc-duct-tick-day { bottom: 0; height: 100%; opacity: 0.8; }
+.mc-duct-day,
+.mc-duct-hour { position: absolute; font-size: 11px; line-height: 13px; white-space: nowrap; pointer-events: none; }
+/* A day's span (from its midnight to the next) holds its label, which
+ * sticks to the strip's left edge and is pushed off by the next day's span;
+ * never narrower than the label, so the label always shows in full. */
+.mc-duct-day { top: 2px; font-weight: 600; min-width: max-content; }
+.mc-duct-day-label { position: sticky; left: 0; display: inline-block; padding: 0 4px; }
+.mc-duct-hour { bottom: 2px; transform: translateX(-50%); }
+/* Like the centre marker, only in the tick band: labels stay clear. */
+.mc-duct-now-line {
+  position: absolute;
+  top: 16px;
+  bottom: 15px;
+  width: 0;
+  border-left: 2px dashed var(--mc-duct-now);
+  pointer-events: none;
+}
+/* The centre marker spans only the tick band: it never covers a label. */
+.mc-duct-timeline-cursor {
+  position: absolute;
+  top: 18px;
+  bottom: 16px;
+  left: 50%;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--mc-duct-cursor);
+  pointer-events: none;
+}
+.mc-duct-timeline-cursor::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -4px;
+  border: 5px solid transparent;
+  border-top-color: var(--mc-duct-cursor);
+}
+.mc-duct-legend {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--mc-route-legend-border);
+}
+@media (min-width: 601px) {
+  .mc-duct-panel { width: min(320px, calc(100vw - 80px)); }
+}
+@media (max-width: 600px) {
+  .mc-duct-drag { display: none; }
+  .mc-duct-title { padding-left: 4px; }
+  .mc-duct-step { width: 32px; min-width: 32px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mc-duct-timeline { scroll-behavior: auto; }
+}
+.mc-duct-legend-row { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
+.mc-duct-swatch {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--mc-route-legend-border);
+}
+.mc-duct-swatch-lora { background: transparent; border: 2px dashed var(--mc-duct-lora); }
+.mc-duct-swatch-edge { background: transparent; border: 2px dotted var(--mc-duct-edge); }
+.mc-duct-scale { margin: 4px 0 8px; }
+.mc-duct-scale-bar {
+  height: 12px;
+  border-radius: 3px;
+  border: 1px solid var(--mc-route-legend-border);
+}
+/* Two lines: a label wraps within its band span (max-width set by JS). */
+.mc-duct-scale-labels { position: relative; height: 30px; font-size: 11px; }
+.mc-duct-scale-label {
+  position: absolute;
+  top: 0;
+  box-sizing: border-box;
+  padding: 2px 0 0 3px;
+  border-left: 1px solid var(--mc-route-legend-fg);
+  white-space: normal;
+  line-height: 1.2;
+}
+.mc-duct-scale-label-end {
+  white-space: nowrap;
+  padding: 2px 3px 0 0;
+  border-left: 0;
+  border-right: 1px solid var(--mc-route-legend-fg);
+  transform: translateX(-100%);
+}
+.mc-duct-legend-caption { margin-top: 2px; color: var(--mc-route-legend-fg); opacity: 0.8; }
+.mc-duct-legend-note,
+.mc-duct-legend-meta { margin-top: 4px; color: var(--mc-route-legend-fg); opacity: 0.8; }
+.mc-duct-popup-title { font-weight: 600; margin-bottom: 2px; }
 
 .mc-route-marker-icon { background: transparent !important; border: none !important; }
 .mc-route-marker {
@@ -6036,4 +6495,38 @@ body.embed #app.app-fixed {
   .nm-policy-list { grid-template-columns: 1fr; }
   .nm-policy-list dd { margin-bottom: 6px; }
   .nm-row-role { margin-left: 0; }
+}
+/* Repeater info section (node detail views) */
+#node-repeater-info, #node-repeater-info-pane { font-size: 13px; }
+.repeater-info-list { margin: 0 0 8px; }
+.repeater-info-notes { white-space: pre-wrap; max-height: 12em; overflow-y: auto; }
+.repeater-info-row { display: flex; gap: 8px; padding: 2px 0; }
+.repeater-info-row dt { flex: 0 0 120px; color: var(--text-muted); }
+.repeater-info-row dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.repeater-info-form label { display: block; margin-bottom: 8px; color: var(--text-muted); }
+.repeater-info-form input, .repeater-info-form select, .repeater-info-form textarea {
+  display: block; width: 100%; box-sizing: border-box; margin-top: 2px;
+  background: var(--input-bg, var(--card-bg)); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px;
+}
+.repeater-info-theirs { border-left: 3px solid var(--border); padding: 2px 0 2px 8px; margin: 0 0 8px; }
+.repeater-info-theirs p { margin: 0 0 4px; color: var(--text-muted); }
+.repeater-info-notice, .repeater-info-msg { color: var(--text-muted); font-size: 12px; }
+.repeater-info-actions { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+.repeater-info-pending { margin: 0 0 4px; color: var(--text-muted); }
+.repeater-info-requests { border-left: 3px solid var(--border); padding: 2px 0 2px 8px; margin: 8px 0; }
+.repeater-info-requests p { margin: 0 0 4px; color: var(--text-muted); }
+.repeater-info-requests ul { list-style: none; margin: 0; padding: 0; }
+.repeater-info-requests li { padding: 2px 0; }
+.repeater-info-requests .btn-primary { padding: 2px 8px; font-size: 12px; }
+/* Global .btn-primary is white on --accent (2.75:1); same fix as .account-btn-primary. */
+.repeater-info-actions .btn-primary { background: var(--accent-strong); color: var(--text-on-accent); }
+.repeater-info-actions .btn-primary:hover { background: var(--palette-blue-700); }
+
+/* Ducting controls on the Live page: clear the VCR bar (the map runs under
+ * it) and, on desktop, the live feed panel pinned to the bottom-left. */
+.live-page .leaflet-bottom.leaflet-left {
+  bottom: calc(var(--vcr-bar-height, 58px) + 10px);
+}
+@media (min-width: 641px) {
+  .live-page .leaflet-bottom.leaflet-left { left: 384px; }
 }

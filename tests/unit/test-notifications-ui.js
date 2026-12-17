@@ -70,13 +70,16 @@ function load(opts) {
     say(id, text, ok) { const el = document.getElementById(id); el.textContent = text; el.ok = !!ok; },
     errText(r) { return (r.data && r.data.error) || ('Request failed (HTTP ' + r.status + ')'); },
   };
+  const nav = { assigned: [], replaced: [] };
   const ctx = { document, CSAuth, console, escapeHtml: loadEscapeHtml(),
+    location: { hash: opts.hash || '', assign(u) { nav.assigned.push(u); } },
+    history: { replaceState(a, b, u) { nav.replaced.push(u); } },
     addEventListener(t, fn) { listeners[t] = fn; },
     MC_USER_MGMT: opts.flag === false ? null : { enabled: true, notifications: opts.notifications !== false } };
   ctx.window = ctx;
   vm.createContext(ctx);
   vm.runInContext(src('public/notifications.js'), ctx);
-  return { N: ctx.CSNotify, els, calls, user, document, fire(t) { if (listeners[t]) listeners[t]({}); } };
+  return { N: ctx.CSNotify, els, calls, user, document, nav, fire(t) { if (listeners[t]) listeners[t]({}); } };
 }
 
 console.log('notifications.js: toggle');
@@ -178,7 +181,48 @@ test('nodes.js mounts the toggle on both views; roles.js and index.html wire the
   assert(src('public/index.html').indexOf('<script src="notifications.js?v=__BUST__"></script>') !== -1);
 });
 
+test('toggle: the account page draws Watch / Watching with the node name; the node page keeps Notify me', () => {
+  const N = load().N;
+  const data = STATE({ watches: [{ pubkey: PK, name: 'Roof', known: true }] });
+  const off = N.toggleHtml('off', data, { watch: true, name: '<b>Roof</b>' });
+  assert(off.indexOf('class="account-btn account-btn-secondary account-watch-btn node-notify-btn"') !== -1, off);
+  assert(off.indexOf('aria-label="Watch &lt;b&gt;Roof&lt;/b&gt;"') !== -1 && off.indexOf('#ph-eye"') !== -1 && /> Watch<\/button>/.test(off), off);
+  const on = N.toggleHtml('on', data, { watch: true, name: 'Roof' });
+  assert(on.indexOf('aria-pressed="true"') !== -1 && on.indexOf('aria-label="Watching Roof"') !== -1 && /> Watching<\/button>/.test(on), on);
+  const page = N.toggleHtml('off', data);
+  assert(page.indexOf('class="btn-primary node-notify-btn"') !== -1 && /> Notify me<\/button>/.test(page), page);
+  const full = N.toggleHtml('full', data, { watch: true, name: 'Roof' });
+  assert(full.indexOf(' disabled') !== -1 && full.indexOf('maximum') === -1, 'the account page repeats the limit on every row: ' + full);
+  assert(N.toggleHtml('full', data).indexOf('maximum') !== -1, 'the node page lost its limit hint');
+});
+
 console.log('notifications.js: account section');
+
+test('section groups Mail, Pushover and Watched nodes, each a labelled box, in that order', () => {
+  const N = load().N;
+  const groups = (html) => (html.match(/<section class="notify-group" aria-labelledby="(\w+)"><h4 id="\1">([^<]*)<\/h4>/g) || [])
+    .map((g) => g.replace(/.*>([^<]*)<\/h4>$/, '$1'));
+  const opens = (html) => (html.match(/<section/g) || []).length, closes = (html) => (html.match(/<\/section>/g) || []).length;
+  const plain = N.sectionHtml(STATE());
+  assert.deepStrictEqual(groups(plain), ['Mail', 'Watched nodes (0 of 50)']);
+  assert.strictEqual(opens(plain), closes(plain));
+  for (const po of [{ subscribe: true, configured: false, enabled: false }, { configured: true, enabled: true, keyHint: 'ABCD' }]) {
+    const html = N.sectionHtml(STATE({ pushover: po }));
+    assert.deepStrictEqual(groups(html), ['Mail', 'Pushover', 'Watched nodes (0 of 50)'], html);
+    assert.strictEqual(opens(html), closes(html), 'unbalanced sections');
+  }
+});
+
+test('section marks the watched nodes the account claimed as yours, linking to My nodes', () => {
+  const N = load().N;
+  const other = 'cd'.repeat(32);
+  const data = STATE({ watches: [{ pubkey: PK, name: 'Roof', known: true }, { pubkey: other, name: 'Hill', known: true }] });
+  const html = N.sectionHtml(data, { isOwned: (pk) => pk === PK });
+  assert.strictEqual((html.match(/>yours</g) || []).length, 1, html);
+  const mine = html.slice(html.indexOf('data-pubkey="' + PK + '"'), html.indexOf('data-pubkey="' + other + '"'));
+  assert(mine.indexOf('href="#/account?tab=nodes" data-tab="nodes"') !== -1, mine);
+  assert.strictEqual(N.sectionHtml(data).indexOf('yours'), -1, 'marked without isOwned');
+});
 
 test('section escapes names and shows events, watches and limits', () => {
   const N = load().N;
@@ -201,6 +245,21 @@ test('node.external is labelled with the instance label and escaped', () => {
   const html = N.sectionHtml(STATE({ availableEvents: ['node.offline', 'node.external'], events: ['node.external'],
     externalLabel: '<b>Coverage</b>' }));
   assert(html.indexOf('data-notify-event="node.external" checked> A watched node gets a &lt;b&gt;Coverage&lt;/b&gt; alert or it clears') !== -1, html);
+});
+
+test('refreshWatches redraws only the watched list and count, from the cache, and keeps the form', async () => {
+  const env = load();
+  await env.N.mountSection(env.document.getElementById('notifySection'), 'notifyMsg');
+  const section = env.els.notifySection.innerHTML;
+  env.N.store(STATE({ watches: [{ pubkey: PK, name: '<b>Roof</b>', known: true }] }));
+  const drawn = await env.N.refreshWatches({ isOwned: (pk) => pk === PK });
+  assert.strictEqual(drawn, true);
+  assert.strictEqual(env.calls.length, 1, 'refreshWatches sent a request');
+  assert.strictEqual(env.els.notifySection.innerHTML, section, 'the form was redrawn (unsaved input lost)');
+  const list = env.els.notifyWatches.innerHTML;
+  assert(list.indexOf('&lt;b&gt;Roof&lt;/b&gt;') !== -1 && list.indexOf('<b>') === -1, list);
+  assert(list.indexOf('account-owned') !== -1, 'no yours chip: ' + list);
+  assert.strictEqual(env.els.notifyGroupWatches.textContent, 'Watched nodes (1 of 50)');
 });
 
 test('Save sends enabled and the checked events; the answer redraws', async () => {
@@ -242,6 +301,96 @@ test('a failed load shows the server message', async () => {
   const env = load({ routes: () => ({ ok: false, status: 500, data: { error: 'internal error' } }) });
   await env.N.mountSection(env.document.getElementById('notifySection'), 'notifyMsg');
   assert.strictEqual(env.els.notifyMsg.textContent, 'internal error');
+});
+
+console.log('notifications.js: Pushover');
+
+const POKEY = 'u'.repeat(30);
+
+test('no Pushover block unless the instance offers it', async () => {
+  const env = load();
+  await env.N.mountSection(env.document.getElementById('notifySection'), 'notifyMsg');
+  assert(env.els.notifySection.innerHTML.indexOf('Pushover') === -1, env.els.notifySection.innerHTML);
+});
+
+test('Pushover key form checks the key, saves it and redraws the saved state', async () => {
+  const saved = STATE({ pushover: { configured: true, enabled: true, keyHint: '<i>' } });
+  const env = load({ routes: (m) => ({ ok: true, status: 200, data: m === 'GET' ? STATE({ pushover: { configured: false, enabled: false } }) : saved }) });
+  await env.N.mountSection(env.document.getElementById('notifySection'), 'notifyMsg');
+  assert(env.els.notifySection.innerHTML.indexOf('id="notifyPushoverKey"') !== -1, env.els.notifySection.innerHTML);
+  env.document.getElementById('notifyPushoverKey').value = 'too short';
+  await env.els.notifyPushoverForm.handlers.submit({ preventDefault() {} });
+  assert.strictEqual(env.calls.length, 1, 'a malformed key was sent');
+  assert(/30 letters and digits/.test(env.els.notifyMsg.textContent));
+  env.document.getElementById('notifyPushoverKey').value = '  ' + POKEY + ' ';
+  await env.els.notifyPushoverForm.handlers.submit({ preventDefault() {} });
+  assert.deepStrictEqual(plain(env.calls[1]), { method: 'PUT', p: '/api/account/notifications/pushover', body: { userKey: POKEY } });
+  const html = env.els.notifySection.innerHTML;
+  assert(html.indexOf('ending in &lt;i&gt;') !== -1 && html.indexOf('<i>') === -1, html);
+  assert(html.indexOf('id="notifyPushoverEnabled" checked') !== -1, html);
+});
+
+test('saved Pushover key: turn off, test, remove', async () => {
+  const on = STATE({ pushover: { configured: true, enabled: true, keyHint: 'uuuu' } });
+  let testOk = true;
+  const env = load({ routes: (m, p, body) => {
+    if (p.endsWith('/test')) return testOk ? { ok: true, status: 204, data: null } : { ok: false, status: 400, data: { error: "Pushover doesn't recognize this user key." } };
+    if (m === 'PUT') return { ok: true, status: 200, data: STATE({ pushover: { configured: true, enabled: body.enabled, keyHint: 'uuuu' } }) };
+    if (m === 'DELETE') return { ok: true, status: 200, data: STATE({ pushover: { configured: false, enabled: false } }) };
+    return { ok: true, status: 200, data: on };
+  } });
+  await env.N.mountSection(env.document.getElementById('notifySection'), 'notifyMsg');
+  await env.els.notifyPushoverTest.handlers.click();
+  assert.deepStrictEqual(plain(env.calls[1]), { method: 'POST', p: '/api/account/notifications/pushover/test' });
+  assert(/Test sent/.test(env.els.notifyMsg.textContent));
+  testOk = false;
+  await env.els.notifyPushoverTest.handlers.click();
+  assert(/doesn't recognize/.test(env.els.notifyMsg.textContent));
+  assert.strictEqual(env.calls[3].method, 'GET', 'a failed test reloads the state');
+  await env.els.notifyPushoverEnabled.handlers.change({ target: { checked: false } });
+  assert.deepStrictEqual(plain(env.calls[4]), { method: 'PUT', p: '/api/account/notifications/pushover', body: { enabled: false } });
+  assert(env.els.notifySection.innerHTML.indexOf('id="notifyPushoverTest" disabled') !== -1, 'test stays off while Pushover is off');
+  await env.els.notifyPushoverRemove.handlers.click();
+  assert.strictEqual(env.calls[5].method, 'DELETE');
+  assert(env.els.notifySection.innerHTML.indexOf('id="notifyPushoverKey"') !== -1, 'the key form is back');
+});
+
+test('Connect Pushover goes to the subscription URL; pasting stays as a fallback', async () => {
+  const env = load({ routes: (m, p) => (p.endsWith('/subscribe')
+    ? { ok: true, status: 200, data: { url: 'https://pushover.net/subscribe/Mesh-abc?success=x' } }
+    : { ok: true, status: 200, data: STATE({ pushover: { subscribe: true, configured: false, enabled: false } }) }) });
+  await env.N.mountSection(env.document.getElementById('notifySection'), 'notifyMsg');
+  const html = env.els.notifySection.innerHTML;
+  assert(html.indexOf('id="notifyPushoverConnect"') !== -1 && html.indexOf('id="notifyPushoverKey"') !== -1, html);
+  await env.els.notifyPushoverConnect.handlers.click();
+  assert.deepStrictEqual(plain(env.calls[1]), { method: 'POST', p: '/api/account/notifications/pushover/subscribe' });
+  assert.deepStrictEqual(env.nav.assigned, ['https://pushover.net/subscribe/Mesh-abc?success=x']);
+});
+
+test('the return from pushover.net is reported once and dropped from the address', async () => {
+  const env = load({ hash: '#/account?section=notifications&pushover=connected',
+    routes: () => ({ ok: true, status: 200, data: STATE({ pushover: { configured: true, enabled: true, keyHint: 'uuuu' } }) }) });
+  await env.N.mountSection(env.document.getElementById('notifySection'), 'notifyMsg');
+  assert(/Pushover is connected/.test(env.els.notifyMsg.textContent) && env.els.notifyMsg.ok);
+  assert.deepStrictEqual(env.nav.replaced, ['#/account?section=notifications']);
+  const odd = load({ hash: '#/account?pushover=nonsense' });
+  await odd.N.mountSection(odd.document.getElementById('notifySection'), 'notifyMsg');
+  assert.strictEqual(odd.document.getElementById('notifyMsg').textContent, '', 'an unknown outcome said something');
+});
+
+test('a signed-out return is taken from the login page address', () => {
+  const env = load({ hash: '#/account/login?pushover=signin' });
+  const outcome = env.N.pushoverOutcome();
+  assert(outcome && /Sign in, then try Connect Pushover again/.test(outcome[0]) && outcome[1] === false);
+  assert.deepStrictEqual(env.nav.replaced, ['#/account/login']);
+  assert.strictEqual(load({ hash: '#/account/login' }).N.pushoverOutcome(), null);
+});
+
+test('the login page reports a Pushover outcome', () => {
+  const account = src('public/account.js');
+  const login = account.slice(account.indexOf('login: function (app)'), account.indexOf('register: function (app)'));
+  assert(/CSNotify\.pushoverOutcome\(\)/.test(login) && /CSAuth\.say\('accountMsg', pushover\[0\], pushover\[1\]\)/.test(login),
+    'views.login does not show the outcome');
 });
 
 test('a second click while a request is in flight sends nothing', async () => {

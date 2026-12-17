@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,50 @@ type AreaEntry struct {
 	match func(lat, lon float64) bool
 }
 
+// AreaMap is config.areas: area key -> AreaEntry. A key that starts with
+// "_" and holds anything but an object is a comment and is skipped, so the
+// "_comment" string in config.example.json does not fail the whole config
+// load (#2458 review). Every other key, "_"-prefixed objects included, must
+// decode as an AreaEntry.
+type AreaMap map[string]AreaEntry
+
+// UnmarshalJSON decodes areas, skipping comment keys (see AreaMap).
+func (m *AreaMap) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw == nil { // "areas": null
+		*m = nil
+		return nil
+	}
+	out := make(AreaMap, len(raw))
+	for k, v := range raw {
+		if strings.HasPrefix(k, "_") && !jsonIsObject(v) {
+			continue
+		}
+		var e AreaEntry
+		if err := json.Unmarshal(v, &e); err != nil {
+			return fmt.Errorf("areas.%s: %w", k, err)
+		}
+		out[k] = e
+	}
+	*m = out
+	return nil
+}
+
+// jsonIsObject reports whether a JSON value is an object.
+func jsonIsObject(v json.RawMessage) bool {
+	for _, c := range v {
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			continue
+		}
+		return c == '{'
+	}
+	return false
+}
+
 // ListLimitsConfig defines maximum row limits for list endpoints to prevent DoS.
 type ListLimitsConfig struct {
 	PacketsMax         int `json:"packetsMax"`
@@ -45,6 +90,11 @@ type Config struct {
 	APIKey     string            `json:"apiKey"`
 	DBPath     string            `json:"dbPath"`
 	ListLimits *ListLimitsConfig `json:"listLimits"`
+
+	// LocationPrivacy serves approximate node positions (location_privacy.go).
+	// locFuzz is the validated fuzzer main installs with setLocationFuzzer.
+	LocationPrivacy *LocationPrivacyConfig `json:"locationPrivacy,omitempty"`
+	locFuzz         *locationFuzzer
 
 	// NodeBlacklist is a list of public keys to exclude from all API responses.
 	// Blacklisted nodes are hidden from node lists, search, detail, map, and stats.
@@ -151,7 +201,7 @@ type Config struct {
 	Runtime   *RuntimeConfig   `json:"runtime,omitempty"`
 	GeoFilter *GeoFilterConfig `json:"geo_filter,omitempty"`
 
-	Areas map[string]AreaEntry `json:"areas,omitempty"`
+	Areas AreaMap `json:"areas,omitempty"`
 	// AreasFile names a GeoJSON FeatureCollection of further areas, relative
 	// to the config directory: real boundaries (coastlines, islands, holes)
 	// in layers, which config.json's polygons cannot hold. See
@@ -170,6 +220,10 @@ type Config struct {
 	// CORSAllowedOrigins is the list of origins permitted to make cross-origin
 	// requests. When empty (default), no Access-Control-* headers are sent,
 	// so browsers enforce same-origin policy. Set to ["*"] to allow all origins.
+	// An entry may use one wildcard label, "https://*.myproject.pages.dev"
+	// (see originMatches); LoadConfig drops malformed wildcards and those over
+	// fewer than three labels, a sanity floor rather than a Public Suffix List
+	// check (see wildcardOrigin).
 	CORSAllowedOrigins []string `json:"corsAllowedOrigins,omitempty"`
 
 	// WebSocket carries the /ws transport limits from #1794. Omitted entirely
@@ -254,6 +308,22 @@ type Config struct {
 	// LoRa RF parameters per node from the MeshCore map (issue #1268).
 	// OPT-IN: nil or an empty nodesUrl starts no fetch.
 	RfParams *RfParamsConfig `json:"rfParams,omitempty"`
+
+	// Radio line-of-sight on the map's packet route view (los_config.go).
+	// OPT-IN: nil or enabled=false fetches no elevation data.
+	LOS *LOSConfig `json:"los,omitempty"`
+
+	// Repeater planner (#/tools/planner, planner_types.go). OPT-IN: nil or
+	// enabled=false fetches no terrain tiles and /api/planner/* answers 404.
+	Planner *PlannerConfig `json:"planner,omitempty"`
+
+	// Tropospheric ducting overlay (ducting_types.go). OPT-IN: nil or
+	// enabled=false makes no Open-Meteo calls and exposes nothing.
+	Ducting *DuctingConfig `json:"ducting,omitempty"`
+
+	// SRTM terrain tiles shared by route LOS and the planner
+	// (terrain_config.go). Read only while one of them is enabled.
+	Terrain *TerrainConfig `json:"terrain,omitempty"`
 }
 
 // CustomizerConfig holds operator-side knobs for the in-app customizer modal.
@@ -327,6 +397,10 @@ type ClientRxCoverageConfig struct {
 	// RequireLinkedCompanion (companion linking): the ingestor drops client
 	// messages from companions no user linked. Only with userManagement.enabled.
 	RequireLinkedCompanion bool `json:"requireLinkedCompanion,omitempty"`
+	// AppURL is the operator's CoreDrive RX web deployment, shown as a QR
+	// code on the coverage page. Only an absolute https URL with a host is
+	// used; see validClientRxAppURL.
+	AppURL string `json:"appUrl,omitempty"`
 }
 
 // ClientRxCoverageEnabled reports whether the opt-in mobile client-RX coverage
@@ -340,6 +414,30 @@ func (c *Config) ClientRxCoverageEnabled() bool {
 // management on).
 func (c *Config) ClientRxRequireLinkedCompanionSet() bool {
 	return c != nil && c.ClientRxCoverage != nil && c.ClientRxCoverage.RequireLinkedCompanion
+}
+
+// ClientRxAppURL returns clientRxCoverage.appUrl when the coverage feature is
+// on and the URL is valid, else "".
+func (c *Config) ClientRxAppURL() string {
+	if !c.ClientRxCoverageEnabled() || !validClientRxAppURL(c.ClientRxCoverage.AppURL) {
+		return ""
+	}
+	return c.ClientRxCoverage.AppURL
+}
+
+// validClientRxAppURL accepts only an absolute https URL with a host name.
+func validClientRxAppURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Hostname() != ""
+}
+
+// warnClientRxAppURL logs one line at startup when clientRxCoverage.appUrl is
+// set but unusable, since the coverage page then silently shows no QR code.
+func warnClientRxAppURL(c *Config) {
+	if c == nil || c.ClientRxCoverage == nil || c.ClientRxCoverage.AppURL == "" || validClientRxAppURL(c.ClientRxCoverage.AppURL) {
+		return
+	}
+	log.Printf("[config] clientRxCoverage.appUrl %q ignored: it must be an absolute https URL with a host", c.ClientRxCoverage.AppURL)
 }
 
 // ClientRfSamplesConfig gates the opt-in RF environment sample stream.
@@ -531,35 +629,59 @@ type ThemeFile struct {
 }
 
 func LoadConfig(baseDirs ...string) (*Config, error) {
+	cfg, _ := loadConfigReport(baseDirs...)
+	return cfg, nil
+}
+
+// configParseFailure is a config file that exists but could not be parsed;
+// LoadConfig skips it and tries the next candidate (or the defaults).
+type configParseFailure struct {
+	Path string
+	Err  error
+}
+
+// configCandidatePaths lists the files LoadConfig tries, in order.
+func configCandidatePaths(baseDirs ...string) []string {
 	if len(baseDirs) == 0 {
 		baseDirs = []string{"."}
 	}
-	paths := make([]string, 0)
+	paths := make([]string, 0, 2*len(baseDirs))
 	for _, d := range baseDirs {
 		paths = append(paths, filepath.Join(d, "config.json"))
 		paths = append(paths, filepath.Join(d, "data", "config.json"))
 	}
+	return paths
+}
 
+// loadConfigReport is LoadConfig that also returns every candidate file it
+// read but could not parse before settling on a file or the defaults. main
+// uses it to refuse a start whose broken config may have dropped a privacy
+// setting (locationPrivacyFailClosed).
+func loadConfigReport(baseDirs ...string) (*Config, []configParseFailure) {
+	var failures []configParseFailure
 	cfg := &Config{Port: 3000}
-	for _, p := range paths {
+	for _, p := range configCandidatePaths(baseDirs...) {
 		data, err := os.ReadFile(p)
 		if err != nil {
 			continue
 		}
 		if err := json.Unmarshal(data, cfg); err != nil {
+			failures = append(failures, configParseFailure{Path: p, Err: err})
 			continue
 		}
 		cfg.NormalizeTimestampConfig()
 		cfg.migrateDeprecatedConfig()
 		cfg.applyListLimitsDefaults()
 		applyCORSEnv(cfg)
-		return cfg, nil
+		cfg.CORSAllowedOrigins = sanitizeCORSOrigins(cfg.CORSAllowedOrigins)
+		return cfg, failures
 	}
 	cfg.NormalizeTimestampConfig()
 	cfg.migrateDeprecatedConfig()
 	cfg.applyListLimitsDefaults()
 	applyCORSEnv(cfg)
-	return cfg, nil // defaults
+	cfg.CORSAllowedOrigins = sanitizeCORSOrigins(cfg.CORSAllowedOrigins)
+	return cfg, failures // defaults
 }
 
 // WebSocketConfig holds the /ws transport limits (#1794). These sit behind
@@ -589,6 +711,12 @@ type WebSocketConfig struct {
 	// X-Forwarded-For may be believed. REQUIRED for the limits to do anything
 	// behind nginx/Caddy/Traefik/ingress: without it every visitor shares the
 	// proxy's address, so the limits are skipped and a warning is logged.
+	// /ws takes the leftmost X-Forwarded-For entry; the terrain-backed
+	// /api/elevation/profile and /api/planner/* limits take the rightmost
+	// entry that is not a trusted proxy, so behind a CDN list the CDN's
+	// ranges here too, or every client looks like the CDN.
+	// A listed proxy MUST append to X-Forwarded-For (nginx $proxy_add_x_forwarded_for);
+	// behind a CDN, anyone sending from inside its ranges can choose the hop used.
 	// Never list an address you do not control; anyone reaching the server
 	// from a trusted address can name any client IP they like.
 	TrustedProxies []string `json:"trustedProxies,omitempty"`
@@ -1210,8 +1338,9 @@ type AnalyticsConfig struct {
 	// refresh. Off by default (always recompute on the interval).
 	PauseWhenIdle bool `json:"pauseWhenIdle,omitempty"`
 	// LoRaPreset is the assumed PHY preset used by the relay-airtime-share
-	// metric to compute true Time-on-Air (issue #1768). Defaults to the
-	// EU MeshCore deployment: 869.6 MHz / BW 62.5 kHz / SF 8 / CR 4/5.
+	// metric to compute true Time-on-Air (issue #1768). Unset fields come
+	// from the radio setting most active observers report, else from
+	// 869.6 MHz / BW 62.5 kHz / SF 8 / CR 4/5 (resolveLoRaPreset).
 	// freq is informational only and surfaces in the analytics caption.
 	LoRaPreset *LoRaPresetConfig `json:"loraPreset,omitempty"`
 }

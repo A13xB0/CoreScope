@@ -28,7 +28,8 @@ type NeighborEntry struct {
 	Role   *string `json:"role"`
 	Count  int     `json:"count"`
 	// CountsByMode breaks Count down by observation hash-prefix mode in bytes
-	// (1, 2, 4, 6). Lets the frontend weight confidence by ambiguity rather
+	// (1, 2, 3; 0 = no hash size: a zero-hop reception or a snapshot edge,
+	// see incCountsByMode). Lets the frontend weight confidence by ambiguity rather
 	// than treating every sighting as equal evidence. Issue #1638.
 	CountsByMode map[int]int      `json:"counts_by_mode,omitempty"`
 	Score        float64          `json:"score"`
@@ -77,6 +78,7 @@ type GraphStats struct {
 	AmbiguousEdges      int     `json:"ambiguous_edges"`
 	AvgClusterSize      float64 `json:"avg_cluster_size"`
 	RejectedEdgesGeoFar uint64  `json:"rejected_edges_geo_far"` // edges dropped at build time by the geo-implausibility filter (#1228)
+	UnprovenFarEdges    int     `json:"unproven_far_edges"`     // edges over packetpath.FarLinkKm left out for want of a 3-byte hash
 }
 
 // ─── Graph accessor on Server ──────────────────────────────────────────────────
@@ -134,7 +136,6 @@ func (s *Server) buildNeighborGraph() *NeighborGraph {
 	}
 	opts := BuildOptions{MaxEdgeKm: DefaultMaxEdgeKm}
 	if s.cfg != nil {
-		opts.EnableLog = s.cfg.DebugAffinity
 		opts.MaxEdgeKm = s.cfg.NeighborMaxEdgeKm()
 		opts.PathTrust = s.cfg.PathTrust
 	}
@@ -247,10 +248,6 @@ func (s *Server) handleNodeNeighbors(w http.ResponseWriter, r *http.Request) {
 		entries = append(entries, entry)
 	}
 
-	// Defense-in-depth: deduplicate unresolved prefix entries that match
-	// resolved pubkey entries in the same neighbor set (fixes #698).
-	entries = dedupPrefixEntries(entries)
-
 	// Sort by score descending.
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Score > entries[j].Score
@@ -283,7 +280,7 @@ func (s *Server) handleNeighborGraph(w http.ResponseWriter, r *http.Request) {
 			minScore = f
 		}
 	}
-	region := r.URL.Query().Get("region")
+	region := strings.Join(normalizeRegionCodes(r.URL.Query().Get("region")), ",")
 	roleFilter := strings.ToLower(r.URL.Query().Get("role"))
 
 	// #1481 P0-1: serve the default-shape request from the atomic-pointer
@@ -335,16 +332,30 @@ func (s *Server) buildDefaultNeighborGraphResponse() NeighborGraphResponse {
 // pipeline previously inlined in handleNeighborGraph.
 func (s *Server) computeNeighborGraphResponse(minCount int, minScore float64, region, roleFilter string) NeighborGraphResponse {
 	graph := s.getNeighborGraph()
-	allEdges := graph.AllEdges()
 	now := time.Now()
 
 	// Resolve region observers if filtering.
 	var regionObs map[string]bool
 	if region != "" && s.store != nil {
-		regionObs = s.store.resolveRegionObservers(region)
+		// Edges key observers by lower-case ID (buildFromStore lower-cases
+		// them, #562), while observers.id is stored as reported, usually
+		// upper case: compare like with like, or every region filter returns
+		// an empty graph.
+		if ids := s.store.resolveRegionObservers(region); ids != nil {
+			regionObs = make(map[string]bool, len(ids))
+			for id := range ids {
+				regionObs[strings.ToLower(id)] = true
+			}
+		}
 	}
 
-	nodeMap := s.buildNodeInfoMap()
+	// An explicit region with no observers cannot contribute any edges.
+	var allEdges []*NeighborEdge
+	var nodeMap map[string]nodeInfo
+	if region == "" || len(regionObs) > 0 {
+		allEdges = graph.AllEdges()
+		nodeMap = s.buildNodeInfoMap()
+	}
 	nodeSet := make(map[string]bool)
 	var filteredEdges []GraphEdge
 	ambiguousCount := 0
@@ -460,6 +471,7 @@ func (s *Server) computeNeighborGraphResponse(minCount int, minScore float64, re
 			AmbiguousEdges:      ambiguousCount,
 			AvgClusterSize:      avgCluster,
 			RejectedEdgesGeoFar: atomic.LoadUint64(&graph.RejectedEdgesGeoFar),
+			UnprovenFarEdges:    graph.UnprovenFarEdges,
 		},
 	}
 }
@@ -526,84 +538,4 @@ func (s *Server) buildNodeInfoMap() map[string]nodeInfo {
 	}
 
 	return m
-}
-
-// dedupPrefixEntries merges unresolved prefix entries with resolved pubkey entries
-// where the prefix is a prefix of the resolved pubkey. Defense-in-depth for #698.
-func dedupPrefixEntries(entries []NeighborEntry) []NeighborEntry {
-	if len(entries) < 2 {
-		return entries
-	}
-
-	// Mark indices of unresolved entries to remove after merging.
-	remove := make(map[int]bool)
-
-	for i := range entries {
-		if entries[i].Pubkey != nil {
-			continue // only check unresolved (no pubkey)
-		}
-		prefix := strings.ToLower(entries[i].Prefix)
-		if prefix == "" {
-			continue
-		}
-		// Find all resolved entries matching this prefix.
-		matchIdx := -1
-		matchCount := 0
-		for j := range entries {
-			if i == j || entries[j].Pubkey == nil {
-				continue
-			}
-			if strings.HasPrefix(strings.ToLower(*entries[j].Pubkey), prefix) {
-				matchIdx = j
-				matchCount++
-			}
-		}
-		// Only merge when exactly one resolved entry matches — ambiguous
-		// prefixes that match multiple resolved neighbors must not be
-		// arbitrarily assigned to one of them.
-		if matchCount != 1 {
-			continue
-		}
-		j := matchIdx
-
-		// Merge counts from unresolved into resolved.
-		entries[j].Count += entries[i].Count
-		if entries[i].CountsByMode != nil {
-			if entries[j].CountsByMode == nil {
-				entries[j].CountsByMode = make(map[int]int)
-			}
-			for m, c := range entries[i].CountsByMode {
-				entries[j].CountsByMode[m] += c
-			}
-		}
-
-		// Preserve higher LastSeen.
-		if entries[i].LastSeen > entries[j].LastSeen {
-			entries[j].LastSeen = entries[i].LastSeen
-		}
-
-		// Merge observers.
-		obsSet := make(map[string]bool)
-		for _, o := range entries[j].Observers {
-			obsSet[o] = true
-		}
-		for _, o := range entries[i].Observers {
-			obsSet[o] = true
-		}
-		entries[j].Observers = observerList(obsSet)
-
-		remove[i] = true
-	}
-
-	if len(remove) == 0 {
-		return entries
-	}
-
-	result := make([]NeighborEntry, 0, len(entries)-len(remove))
-	for i, e := range entries {
-		if !remove[i] {
-			result = append(result, e)
-		}
-	}
-	return result
 }

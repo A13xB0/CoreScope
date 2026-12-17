@@ -1,6 +1,7 @@
 /* Unit tests for frontend helper functions (tested via VM sandbox) */
 'use strict';
 const REPO_ROOT = require('path').resolve(__dirname, '..', '..');
+const { loadApiBase } = require('./api-base-sandbox');
 const vm = require('vm');
 const fs = require('fs');
 const assert = require('assert');
@@ -86,6 +87,7 @@ function makeSandbox() {
     requestAnimationFrame: (cb) => setTimeout(cb, 0),
   };
   vm.createContext(ctx);
+  loadApiBase(ctx);
   return ctx;
 }
 
@@ -106,15 +108,17 @@ function loadInCtx(ctx, file) {
 
 // The real pathHashSize from app.js, for sandboxes that stub app.js piece by
 // piece (loading app.js into them would replace their api/registerPage stubs).
-let _appPathHashSize = null;
-function realPathHashSize() {
-  if (!_appPathHashSize) {
-    const appCtx = makeSandbox();
-    loadInCtx(appCtx, 'public/roles.js');
-    loadInCtx(appCtx, 'public/app.js');
-    _appPathHashSize = appCtx.pathHashSize;
+let _appCtx = null;
+function realAppHelper(name) {
+  if (!_appCtx) {
+    _appCtx = makeSandbox();
+    loadInCtx(_appCtx, 'public/roles.js');
+    loadInCtx(_appCtx, 'public/app.js');
   }
-  return _appPathHashSize;
+  return _appCtx[name];
+}
+function realPathHashSize() {
+  return realAppHelper('pathHashSize');
 }
 
 // ===== APP.JS TESTS =====
@@ -378,6 +382,9 @@ console.log('\n=== nodes.js: getStatusTooltip / getStatusInfo (extracted) ===');
     /function getStatusTooltip/,
     'window.__nodesExport.getStatusTooltip = getStatusTooltip; function getStatusTooltip'
   ).replace(
+    /function advertSignal/,
+    'window.__nodesExport.advertSignal = advertSignal; function advertSignal'
+  ).replace(
     /function getStatusInfo/,
     'window.__nodesExport.getStatusInfo = getStatusInfo; function getStatusInfo'
   ).replace(
@@ -395,6 +402,9 @@ console.log('\n=== nodes.js: getStatusTooltip / getStatusInfo (extracted) ===');
   ).replace(
     /function renderHashInconsistencyWarning/,
     'window.__nodesExport.renderHashInconsistencyWarning = renderHashInconsistencyWarning; function renderHashInconsistencyWarning'
+  ).replace(
+    /function advertHashSizeBadge/,
+    'window.__nodesExport.advertHashSizeBadge = advertHashSizeBadge; function advertHashSizeBadge'
   ).replace(
     /function dupNameBadge/,
     'window.__nodesExport.dupNameBadge = dupNameBadge; function dupNameBadge'
@@ -424,8 +434,28 @@ console.log('\n=== nodes.js: getStatusTooltip / getStatusInfo (extracted) ===');
 
   if (ex.getStatusTooltip) {
     const gst = ex.getStatusTooltip;
-    test('active repeater tooltip mentions 72h', () => {
-      assert.ok(gst('repeater', 'active').includes('72h'));
+    test('active repeater tooltip names the firmware flood advert default', () => {
+      assert.ok(gst('repeater', 'active').includes('flood-advertise every 47h by default (3-168h, or off)'));
+    });
+    test('advertSignal: SNR and RSSI only from a reception of the node itself', () => {
+      const sig = ex.advertSignal;
+      const pk = 'AABB';
+      const row = (o) => Object.assign({ observer_name: 'Obs A', observer_id: 'oa', snr: 7.5, rssi: -92 }, o);
+      assert.strictEqual(sig(row({ path_json: '[]' }), pk), ' · SNR 7.5dB · RSSI -92dBm');
+      assert.strictEqual(sig(row({ path_json: '[]', snr: 0, rssi: null }), pk), ' · SNR 0dB');
+      // A hop, a missing or unparsable path: no measurement of this node.
+      for (const path_json of ['["A1B2"]', null, '', 'not json', 'null', undefined]) {
+        assert.strictEqual(sig(row({ path_json }), pk), '', String(path_json));
+      }
+      // Its own logged transmission, or the node observing itself.
+      assert.strictEqual(sig(row({ path_json: '[]', direction: 'tx' }), pk), '');
+      assert.strictEqual(sig(row({ path_json: '[]', observer_id: 'aabb' }), pk), '');
+      // The row has the longest path; a direct reception among its observations is named.
+      const relayed = row({ path_json: '["A1B2"]', observations: [
+        { observer_name: 'Obs A', observer_id: 'oa', path_json: '["A1B2"]', snr: 7.5, rssi: -92 },
+        { observer_name: 'Obs <B>', observer_id: 'ob', path_json: '[]', snr: -3, rssi: -110 },
+      ] });
+      assert.strictEqual(sig(relayed, pk), ' · direct at Obs &lt;B&gt; · SNR -3dB · RSSI -110dBm');
     });
     test('stale companion tooltip mentions normal', () => {
       assert.ok(gst('companion', 'stale').includes('normal'));
@@ -462,14 +492,6 @@ console.log('\n=== nodes.js: getStatusTooltip / getStatusInfo (extracted) ===');
     });
     // #2260 review: the newest timestamp is shown, not the first present. An
     // older _lastHeard (a cached fetch) must not hide a fresher last_heard.
-    test('getStatusInfo: uncertain repeater says so and why (#2260)', () => {
-      const old = new Date(Date.now() - 84 * 3600000).toISOString();
-      const info = gsi({ role: 'repeater', last_seen: old, last_heard: old, last_relayed: new Date(Date.now() - 240000).toISOString() });
-      assert.strictEqual(info.status, 'uncertain');
-      assert.ok(info.statusLabel.includes('Uncertain'), info.statusLabel);
-      assert.ok(info.explanation.includes('shared hop prefix'), info.explanation);
-      assert.ok(info.statusTooltip.includes('another one'), info.statusTooltip);
-    });
     test('getStatusInfo shows the newest of _lastHeard and last_heard', () => {
       const fresh = new Date(Date.now() - 60000).toISOString();
       const old = new Date(Date.now() - 96 * 3600000).toISOString();
@@ -480,7 +502,49 @@ console.log('\n=== nodes.js: getStatusTooltip / getStatusInfo (extracted) ===');
     });
   }
 
+  // #1154: exercise the real timestamp formatter in each status explanation.
+  const timestampCtx = makeNodesSandbox();
+  timestampCtx.Date = class extends Date { static now() { return Date.parse('2025-06-10T12:00:00Z'); } };
+  timestampCtx.localStorage.setItem('meshcore-timestamp-mode', 'ago');
+  timestampCtx.localStorage.setItem('meshcore-timestamp-timezone', 'utc');
+  timestampCtx.localStorage.setItem('meshcore-timestamp-format', 'iso');
+  const statusInfo = timestampCtx.window._nodesGetStatusInfo;
+  const timestampSpans = html => Array.from(html.matchAll(/<span class="timestamp-text" title="([^"]*)">([^<]*)<\/span>/g), m => [m[1], m[2]]);
+  const certain = '2025-06-10T11:55:00Z', old = '2025-06-06T12:00:00Z', relayed = '2025-06-10T11:59:00Z';
+
+  test('active status explanation retains the newest certain timestamp and exact tooltip (#1154)', () => {
+    const info = statusInfo({ role: 'repeater', _lastHeard: old, last_heard: certain, last_seen: old, last_relayed: relayed });
+    assert.strictEqual(info.status, 'active');
+    assert.ok(info.statusLabel.includes('Active'));
+    assert.strictEqual(info.lastHeardMs, Date.parse(certain));
+    assert.strictEqual(info.explanation.replace(/<[^>]*>/g, ''), 'Last heard 5m ago');
+    assert.deepStrictEqual(timestampSpans(info.explanation), [['2025-06-10 11:55:00', '5m ago']]);
+  });
+
+  test('a relay time does not enter the explanation of a silent or never heard node', () => {
+    const silent = statusInfo({ role: 'repeater', last_heard: old, last_relayed: relayed });
+    assert.strictEqual(silent.status, 'stale');
+    assert.ok(silent.statusLabel.includes('Stale'));
+    assert.strictEqual(silent.lastHeardMs, Date.parse(old));
+    assert.strictEqual(silent.explanation, 'Not heard for 4d — repeaters and rooms flood-advertise every 47h by default (3-168h, or off)');
+    const never = statusInfo({ role: 'room', last_seen: null, last_heard: 'invalid', last_relayed: relayed });
+    assert.strictEqual(never.status, 'stale');
+    assert.strictEqual(never.lastHeardMs, 0);
+  });
+
+  test('status explanation preserves the future clock warning and original date (#1154)', () => {
+    const info = statusInfo({ role: 'repeater', last_heard: '2025-06-10T12:05:00Z', last_relayed: relayed });
+    assert.strictEqual(info.status, 'active');
+    assert.deepStrictEqual(timestampSpans(info.explanation), [['in 5m', '2025-06-10 12:05:00']]);
+    assert.strictEqual((info.explanation.match(/class="timestamp-future-icon"/g) || []).length, 1);
+    assert.ok(info.explanation.includes('Timestamp is in the future — node clock may be skewed'));
+  });
+
   if (ex.renderNodeBadges) {
+    test('multibyte badge tooltip names the advert path byte, not Feat1/Feat2', () => {
+      const html = ex.renderNodeBadges({ role: 'repeater', public_key: 'abcdef1234', hash_size: 2, last_heard: new Date().toISOString() }, '#ff0000');
+      assert.ok(html.includes('path byte of its adverts') && !html.includes('Feat'), html);
+    });
     test('renderNodeBadges includes role', () => {
       const html = ex.renderNodeBadges({ role: 'repeater', public_key: 'abcdef1234', last_heard: new Date().toISOString() }, '#ff0000');
       assert.ok(html.includes('repeater'));
@@ -587,6 +651,72 @@ console.log('\n=== nodes.js: getStatusTooltip / getStatusInfo (extracted) ===');
     });
   }
 
+  test('buildDupNameMap treats Constructor as a node name (#2696)', () => {
+    const map = ex.buildDupNameMap([
+      { name: 'Constructor', public_key: 'key1' },
+      { name: 'CONSTRUCTOR', public_key: 'key2' },
+      { name: 'constructor', public_key: 'key1' },
+    ]);
+    assert.deepStrictEqual(Array.from(map.constructor), ['key1', 'key2']);
+    assert.ok(ex.dupNameBadge('Constructor', 'key1', map).includes('>(2)</span>'));
+  });
+
+  test('dupNameBadge bounds the preview but counts all distinct keys sharing a default name (#2696)', () => {
+    const size = 4096;
+    const nodes = Array.from({ length: size }, (_, i) => ({
+      name: i % 2 ? 'Default' : 'DEFAULT',
+      public_key: i.toString(16).padStart(8, '0') + 'a'.repeat(56),
+    }));
+    const map = ex.buildDupNameMap([...nodes, { ...nodes[0], name: 'default' }]);
+    assert.strictEqual(map.default.length, size);
+    // The current key may be inside or outside the preview window.
+    for (const node of [nodes[0], nodes[size - 1]]) {
+      const html = ex.dupNameBadge(node.name, node.public_key, map);
+      assert.ok(html.includes('>(' + size + ')</span>'), 'badge must show the full unique count');
+      const title = /title="([^"]+)"/.exec(html)[1];
+      assert.ok(title.length <= 200, 'tooltip grew to ' + title.length + ' characters');
+      const prefixes = title.match(/[a-f0-9]{8}/gi) || [];
+      assert.ok(prefixes.includes(nodes[1].public_key.slice(0, 8)), 'show another key');
+      assert.ok(!prefixes.includes(node.public_key.slice(0, 8)), 'exclude the current key');
+      assert.ok(title.includes((size - 1 - prefixes.length) + ' more'), 'count only omitted peers');
+    }
+  });
+
+  test('dupNameBadge reads a bounded number of keys per row (#2696)', () => {
+    let reads = 0;
+    const keys = new Proxy(Array.from({ length: 4096 }, (_, i) => String(i)), {
+      get(target, prop) {
+        if (/^\d+$/.test(String(prop))) reads++;
+        return target[prop];
+      },
+    });
+    ex.dupNameBadge('Default', '4095', { default: keys });
+    assert.ok(reads <= 32, 'one badge read ' + reads + ' keys');
+  });
+
+  // --- advertHashSizeBadge: the path byte follows the transport codes ---
+  if (ex.advertHashSizeBadge) {
+    const badge = ex.advertHashSizeBadge;
+    test('advertHashSizeBadge reads the path byte of a flood advert', () => {
+      assert.ok(badge('11' + '42' + 'aaaabbbb' + '00').includes('>2B<'));
+    });
+    test('advertHashSizeBadge skips the transport codes on a transport route', () => {
+      // Header 0x10 = ADVERT on TRANSPORT_FLOOD; codes c1ff 0000 (byte 1 = 0xC1
+      // read as a path byte gave 4-byte hashes, "4B"); path byte 0x81 = one
+      // 3-byte hop.
+      assert.ok(badge('10' + 'c1ff0000' + '81' + 'aabbcc' + '00').includes('>3B<'));
+    });
+    test('advertHashSizeBadge: a zero-hop flood advert carries its size, a direct zero-hop none', () => {
+      assert.ok(badge('11' + '40' + '00').includes('>2B<'));
+      assert.strictEqual(badge('12' + '00' + '00'), '');
+    });
+    test('advertHashSizeBadge is empty without raw_hex', () => {
+      assert.strictEqual(badge(null), '');
+    });
+  } else {
+    test('advertHashSizeBadge is exported', () => { assert.fail('not exported'); });
+  }
+
   // --- renderHashInconsistencyWarning tests (fixes #190) ---
   if (ex.renderHashInconsistencyWarning) {
     const warn = ex.renderHashInconsistencyWarning;
@@ -666,107 +796,105 @@ console.log('\n=== hop-resolver.js ===');
     assert.strictEqual(HR.ready(), true);
   });
 
-  test('resolve single unique prefix', () => {
-    HR.init([
-      { public_key: 'abcdef1234567890', name: 'NodeA', lat: 37.3, lon: -122.0, role: 'repeater' },
-      { public_key: '123456abcdef0000', name: 'NodeB', lat: 37.4, lon: -122.1, role: 'repeater' },
-    ]);
-    const result = HR.resolve(['ab'], null, null, null, null);
-    assert.strictEqual(result['ab'].name, 'NodeA');
+  const A = { public_key: 'abcdef1234567890', name: 'NodeA', lat: 37.3, lon: -122.0, role: 'repeater' };
+  const B = { public_key: '123456abcdef0000', name: 'NodeB', lat: 37.4, lon: -122.1, role: 'repeater' };
+  const A2 = { public_key: 'abcd001234567890', name: 'NodeA2', lat: 38.0, lon: -121.0, role: 'repeater' };
+  const names = (hops, opts) => Array.from(HR.resolvePath(hops, opts), e => e.name);
+
+  test('a prefix of one node is named, case-insensitively', () => {
+    HR.init([A, B]);
+    assert.deepStrictEqual(names(['ab', 'ABCD', '123456']), ['NodeA', null, 'NodeB']);
+    assert.strictEqual(HR.resolvePath(['ABCDEF'])[0].pubkey, A.public_key);
   });
 
-  test('resolve ambiguous prefix', () => {
-    HR.init([
-      { public_key: 'abcdef1234567890', name: 'NodeA', lat: 37.3, lon: -122.0, role: 'repeater' },
-      { public_key: 'abcd001234567890', name: 'NodeC', lat: 38.0, lon: -121.0, role: 'repeater' },
-    ]);
-    const result = HR.resolve(['ab'], null, null, null, null);
-    assert.ok(result['ab'].ambiguous);
-    assert.strictEqual(result['ab'].candidates.length, 2);
+  test('a shared prefix has no name, also next to one of its nodes', () => {
+    HR.init([A, B, A2]);
+    HR.setAffinity({ edges: [{ source: B.public_key, target: A.public_key, score: 1 }] });
+    const e = HR.resolvePath(['12', 'ab'])[1];
+    assert.strictEqual(e.name, null);
+    assert.strictEqual(e.pubkey, null);
+    assert.deepStrictEqual(Array.from(e.candidates, c => c.name), ['NodeA', 'NodeA2']);
+    assert.deepStrictEqual(names(['abcd00']), ['NodeA2']);
+    HR.setAffinity(null);
   });
 
-  test('resolve unknown prefix returns null name', () => {
-    HR.init([{ public_key: 'abcdef1234567890', name: 'NodeA' }]);
-    const result = HR.resolve(['ff'], null, null, null, null);
-    assert.strictEqual(result['ff'].name, null);
+  test('an unknown prefix has no name and no candidates', () => {
+    HR.init([A]);
+    const e = HR.resolvePath(['ff'])[0];
+    assert.strictEqual(e.name, null);
+    assert.strictEqual(e.candidates.length, 0);
+    assert.strictEqual(HR.resolvePath([]).length, 0);
+    assert.strictEqual(HR.resolvePath(null).length, 0);
   });
 
-  test('empty hops returns empty', () => {
-    const result = HR.resolve([], null, null, null, null);
-    assert.strictEqual(Object.keys(result).length, 0);
+  test('only repeaters and rooms are hops', () => {
+    HR.init([A, Object.assign({}, A2, { role: 'companion' }), Object.assign({}, B, { role: 'room_server' })]);
+    assert.deepStrictEqual(names(['ab', '12']), ['NodeA', 'NodeB']);
+    assert.strictEqual(HR.certainNode(A2.public_key).name, 'NodeA2', 'a full pubkey names any node');
   });
 
-  test('geo disambiguation with origin anchor', () => {
-    HR.init([
-      { public_key: 'abcdef1234567890', name: 'NearNode', lat: 37.31, lon: -122.01, role: 'repeater' },
-      { public_key: 'abcd001234567890', name: 'FarNode', lat: 50.0, lon: 10.0, role: 'repeater' },
-    ]);
-    const result = HR.resolve(['ab'], 37.3, -122.0, null, null);
-    // Should prefer the nearer node
-    assert.strictEqual(result['ab'].name, 'NearNode');
+  test('a hop shorter than pathTrust has no name', () => {
+    HR.init([A]);
+    ctx.window.MC_meetsPathTrust = h => h.length >= 4;
+    const e = HR.resolvePath(['ab', 'abcd']);
+    delete ctx.window.MC_meetsPathTrust;
+    assert.strictEqual(e[0].name, null);
+    assert.strictEqual(e[0].candidates.length, 1);
+    assert.strictEqual(e[1].name, 'NodeA');
   });
 
-  test('regional filtering with IATA', () => {
-    HR.init(
-      [
-        { public_key: 'abcdef1234567890', name: 'SFONode', lat: 37.6, lon: -122.4, role: 'repeater' },
-        { public_key: 'abcd001234567890', name: 'LHRNode', lat: 51.5, lon: -0.1, role: 'repeater' },
-      ],
-      {
-        observers: [{ id: 'obs1', iata: 'SFO' }],
-        iataCoords: { SFO: { lat: 37.6, lon: -122.4 } },
-      }
-    );
-    const result = HR.resolve(['ab'], null, null, null, null, 'obs1');
-    assert.strictEqual(result['ab'].name, 'SFONode');
-    assert.ok(!result['ab'].ambiguous);
-  });
-}
-
-// ===== resolveFromServer (hop-resolver.js, M4 #555) =====
-console.log('\n=== resolveFromServer (hop-resolver.js) ===');
-{
-  const ctx = makeSandbox();
-  ctx.IATA_COORDS_GEO = {};
-  loadInCtx(ctx, 'public/hop-resolver.js');
-  const HR = ctx.window.HopResolver;
-
-  test('resolveFromServer works without init (uses pubkey prefix as name)', () => {
-    const pk = 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890';
-    const result = HR.resolveFromServer(['AB'], [pk]);
-    assert.strictEqual(result['AB'].name, pk.slice(0, 8));
-    assert.strictEqual(result['AB'].pubkey, pk);
+  test('a node appears once in a path, and never when it sent the packet', () => {
+    HR.init([A, B]);
+    assert.deepStrictEqual(names(['ab', '12', 'ab']), ['NodeA', 'NodeB', null]);
+    assert.deepStrictEqual(names(['12', 'ab'], { from: A.public_key.toUpperCase() }), ['NodeB', null]);
+    assert.deepStrictEqual(names(['ab', '12', 'ab'], { allowRevisit: true }), ['NodeA', 'NodeB', 'NodeA']);
+    assert.deepStrictEqual(names(['ab', 'ab'], { allowRevisit: true }), ['NodeA', null]);
   });
 
-  test('resolveFromServer with matching node', () => {
-    const pubkey = 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890';
-    HR.init([{ public_key: pubkey, name: 'NodeA', lat: 37.3, lon: -122.0 }]);
-    const result = HR.resolveFromServer(['AB'], [pubkey]);
-    assert.strictEqual(result['AB'].name, 'NodeA');
-    assert.strictEqual(result['AB'].pubkey, pubkey);
-    assert.ok(!result['AB'].ambiguous);
+  test('with an aligned resolvedPath a hop needs both', () => {
+    HR.init([A, B, A2]);
+    const other = 'cc11111111111111';
+    assert.deepStrictEqual(names(['12', 'cc'], { resolvedPath: [B.public_key.toUpperCase(), other] }), ['NodeB', null], 'it never adds a name');
+    assert.deepStrictEqual(names(['12'], { resolvedPath: [null] }), [null], 'the server knows why it is not certain');
+    assert.deepStrictEqual(names(['ab'], { resolvedPath: [A2.public_key] }), [null], 'a stored guess for a shared prefix');
+    assert.deepStrictEqual(names(['12'], { resolvedPath: [other] }), [null], 'two opinions');
+    assert.deepStrictEqual(names(['ab', '12'], { resolvedPath: [B.public_key] }), [null, 'NodeB'], 'one of another length is ignored');
   });
 
-  test('resolveFromServer with null entry skips it', () => {
-    const pubkey = 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890';
-    HR.init([{ public_key: pubkey, name: 'NodeA', lat: 37.3, lon: -122.0 }]);
-    const result = HR.resolveFromServer(['AB', 'CD'], [pubkey, null]);
-    assert.strictEqual(result['AB'].name, 'NodeA');
-    assert.ok(!('CD' in result)); // null entries are skipped
+  test('a name far from every located hop around it is unreliable', () => {
+    const far = { public_key: 'cc00000000000000', name: 'Far', lat: 50, lon: 10, role: 'repeater' };
+    const proof = Object.assign({}, far, { public_key: 'dddddd0000000000' });
+    HR.init([A, B, far, proof]);
+    const flags = hops => Array.from(HR.resolvePath(hops), e => e.unreliable);
+    assert.deepStrictEqual(flags(['ab', 'cc', '12']), [false, true, false]);
+    assert.deepStrictEqual(flags(['ab', 'cc']), [true, true], 'either can be the wrong one');
+    assert.deepStrictEqual(flags(['12', 'ab', 'cc']), [false, false, true]);
+    assert.deepStrictEqual(flags(['cc']), [false], 'nothing to compare with');
+    assert.deepStrictEqual(flags(['ab', 'dddddd', '12']), [true, false, true], 'a 3-byte hash is proof, so the others are the odd ones');
   });
 
-  test('resolveFromServer with unknown pubkey uses prefix', () => {
-    HR.init([{ public_key: 'aaaa0000', name: 'Other' }]);
-    const unknownPk = '1111111111111111111111111111111111111111111111111111111111111111';
-    const result = HR.resolveFromServer(['AB'], [unknownPk]);
-    assert.strictEqual(result['AB'].name, unknownPk.slice(0, 8));
-    assert.strictEqual(result['AB'].pubkey, unknownPk);
+  test('add() indexes a new node once', () => {
+    HR.init([A]);
+    HR.add(A2);
+    HR.add(A2);
+    assert.strictEqual(HR.resolvePath(['ab'])[0].candidates.length, 2);
+    assert.strictEqual(HR.nodeForKey(A2.public_key).name, 'NodeA2');
   });
 
-  test('resolveFromServer mismatched lengths returns empty', () => {
-    HR.init([{ public_key: 'abcdef1234567890', name: 'NodeA' }]);
-    const result = HR.resolveFromServer(['AB', 'CD'], ['abcdef1234567890']);
-    assert.strictEqual(Object.keys(result).length, 0);
+  test('nodeForKey names a short hash only when one node of any role has it', () => {
+    HR.init([A, B, Object.assign({}, A2, { role: 'companion' })]);
+    assert.strictEqual(HR.nodeForKey('12').name, 'NodeB');
+    assert.strictEqual(HR.nodeForKey('ab'), null);
+    assert.strictEqual(HR.nodeForKey('abcd00').name, 'NodeA2');
+  });
+
+  test('getAffinity works both ways, weight when there is no score', () => {
+    HR.setAffinity({ edges: [{ source: 'aaa', target: 'bbb', score: 0.95 }, { source: 'ccc', target: 'ddd', weight: 5 }] });
+    assert.strictEqual(HR.getAffinity('bbb', 'aaa'), 0.95);
+    assert.strictEqual(HR.getAffinity('ccc', 'ddd'), 5);
+    assert.strictEqual(HR.getAffinity('aaa', 'zzz'), 0);
+    HR.setAffinity(undefined);
+    assert.strictEqual(HR.getAffinity('aaa', 'bbb'), 0);
   });
 }
 
@@ -844,88 +972,6 @@ console.log('\n=== haversineKm (hop-resolver.js) ===');
   });
 }
 
-// ===== pickByAffinity — neighbor-graph + centroid scoring (#874) =====
-console.log('\n=== pickByAffinity neighbor-graph scoring (#874) ===');
-{
-  const ctx = makeSandbox();
-  ctx.IATA_COORDS_GEO = {};
-  loadInCtx(ctx, 'public/hop-resolver.js');
-  const HR = ctx.window.HopResolver;
-
-  // Two nodes sharing prefix "ab", hundreds of km apart.
-  // NodeSF is near San Francisco, NodeDEN is near Denver.
-  const nodeSF = { public_key: 'ab11111111111111', name: 'NodeSF', lat: 37.7, lon: -122.4, role: 'repeater' };
-  const nodeDEN = { public_key: 'ab22222222222222', name: 'NodeDEN', lat: 39.7, lon: -104.9, role: 'repeater' };
-  // A known neighbor of NodeSF (in the graph)
-  const nodeNeighbor = { public_key: 'cc33333333333333', name: 'SFNeighbor', lat: 37.8, lon: -122.3, role: 'repeater' };
-  // Another known node near Denver
-  const nodeDenNeighbor = { public_key: 'dd44444444444444', name: 'DENNeighbor', lat: 39.8, lon: -105.0, role: 'repeater' };
-
-  test('#874: graph edge scoring picks correct regional candidate (SF)', () => {
-    HR.init([nodeSF, nodeDEN, nodeNeighbor, nodeDenNeighbor]);
-    HR.setAffinity({ edges: [
-      { source: 'cc33333333333333', target: 'ab11111111111111', weight: 5 },
-      { source: 'dd44444444444444', target: 'ab22222222222222', weight: 5 },
-    ]});
-    // Path: SFNeighbor → [ab??] → DENNeighbor
-    // With graph edges, ab11 (NodeSF) has edge to SFNeighbor, ab22 (NodeDEN) has edge to DENNeighbor
-    // Prev=SFNeighbor, Next=DENNeighbor → both have score 5, but SFNeighbor edge only to ab11
-    const result = HR.resolve(['cc', 'ab', 'dd'],
-      null, null, null, null);
-    assert.strictEqual(result['ab'].name, 'NodeSF',
-      'Should pick NodeSF because it has a graph edge to prev hop SFNeighbor');
-  });
-
-  test('#874: graph edge scoring — next hop breaks tie', () => {
-    HR.init([nodeSF, nodeDEN, nodeNeighbor, nodeDenNeighbor]);
-    HR.setAffinity({ edges: [
-      { source: 'dd44444444444444', target: 'ab22222222222222', weight: 8 },
-      // No edge from SFNeighbor to either ab node
-    ]});
-    // Path: SFNeighbor → [ab??] → DENNeighbor
-    // Only ab22 (NodeDEN) has edge to DENNeighbor (next hop)
-    const result = HR.resolve(['cc', 'ab', 'dd'],
-      null, null, null, null);
-    assert.strictEqual(result['ab'].name, 'NodeDEN',
-      'Should pick NodeDEN because it has graph edge to next hop DENNeighbor');
-  });
-
-  test('#874: centroid fallback when no graph edges exist', () => {
-    HR.init([nodeSF, nodeDEN, nodeNeighbor]);
-    HR.setAffinity({ edges: [] }); // no edges at all
-    // Path: SFNeighbor → [ab??]
-    // SFNeighbor is at (37.8, -122.3), centroid is just that point
-    // NodeSF (37.7, -122.4) is ~14km away, NodeDEN (39.7, -104.9) is ~1500km away
-    const result = HR.resolve(['cc', 'ab'],
-      null, null, null, null);
-    assert.strictEqual(result['ab'].name, 'NodeSF',
-      'Should pick NodeSF via centroid proximity to SFNeighbor');
-  });
-
-  test('#874: centroid uses average of prev+next positions', () => {
-    // Prev near SF, next near Denver → centroid is midpoint (~Nevada)
-    // NodeDEN is closer to Nevada midpoint than NodeSF
-    const nodeMid = { public_key: 'ee55555555555555', name: 'MidNode', lat: 38.5, lon: -114.0, role: 'repeater' };
-    HR.init([nodeSF, nodeDEN, nodeNeighbor, nodeDenNeighbor, nodeMid]);
-    HR.setAffinity({ edges: [] });
-    // Path: SFNeighbor → [ab??] → DENNeighbor
-    // centroid = avg(37.8,-122.3, 39.8,-105.0) = (38.8, -113.65) — closer to Denver
-    const result = HR.resolve(['cc', 'ab', 'dd'],
-      null, null, null, null);
-    assert.strictEqual(result['ab'].name, 'NodeDEN',
-      'Should pick NodeDEN because centroid of SF+Denver neighbors is closer to Denver');
-  });
-
-  test('#874: fallback when no context at all', () => {
-    HR.init([nodeSF, nodeDEN]);
-    HR.setAffinity({ edges: [] });
-    // Single ambiguous hop, no origin/observer, no neighbors
-    const result = HR.resolve(['ab'], null, null, null, null);
-    assert.ok(result['ab'].ambiguous || result['ab'].name != null,
-      'Should resolve to some candidate without crashing');
-  });
-}
-
 // ===== SNR/RSSI Number casting =====
 {
   // These test the pattern used in observer-detail.js, home.js, traces.js, live.js
@@ -995,32 +1041,21 @@ console.log('\n=== roles.js: getNodeStatus (#1598) ===');
     assert.strictEqual(getNodeStatus({
       role: 'repeater', last_seen: iso(100 * H), last_heard: iso(80 * H)
     }), 'stale'));
-  // #2260: last_relayed also counts 1-byte prefix matches of other repeaters.
-  // A repeater silent for days kept showing "Active, last relayed 4m ago".
-  // Without certain evidence but with its shared prefix still in paths it is
-  // 'uncertain': neither proof of life nor of an outage.
-  test('node: last_relayed alone makes a silent repeater uncertain, not active (#2260)', () =>
-    assert.strictEqual(getNodeStatus({
-      role: 'repeater', last_seen: iso(84 * H), last_heard: iso(84 * H), last_relayed: iso(4 * 60000)
-    }), 'uncertain'));
-  test('node: last_relayed alone makes a silent room uncertain (#2260)', () =>
-    assert.strictEqual(getNodeStatus({
-      role: 'room', last_seen: iso(90 * H), last_relayed: iso(10 * 60000)
-    }), 'uncertain'));
-  test('node: an old last_relayed leaves a silent repeater stale (#2260)', () =>
-    assert.strictEqual(getNodeStatus({
-      role: 'repeater', last_seen: iso(90 * H), last_relayed: iso(80 * H)
-    }), 'stale'));
-  test('node: a companion is never uncertain, last_relayed means nothing for it', () =>
-    assert.strictEqual(getNodeStatus({
-      role: 'companion', last_seen: iso(30 * H), last_relayed: iso(5 * 60000)
-    }), 'stale'));
-  test('node: certain evidence wins over uncertain', () =>
-    assert.strictEqual(getNodeStatus({
-      role: 'repeater', last_seen: iso(90 * H), last_heard: iso(60000), last_relayed: iso(30000)
-    }), 'active'));
-  test('legacy (role, ms) form never returns uncertain', () =>
-    assert.strictEqual(getNodeStatus('repeater', Date.now() - 80 * H), 'stale'));
+  // The server folds every certain relay into last_heard, so the status reads
+  // only that: a repeater is alive or it is not.
+  test('node: last_relayed does not change the status', () => {
+    for (const role of ['repeater', 'room', 'companion']) {
+      assert.strictEqual(getNodeStatus({
+        role, last_seen: iso(84 * H), last_heard: iso(84 * H), last_relayed: iso(4 * 60000)
+      }), 'stale', role);
+    }
+  });
+  test('a saved status filter the page no longer offers falls back to all', () => {
+    for (const [saved, want] of [['active', 'active'], ['stale', 'stale'], ['all', 'all'], ['uncertain', 'all'], [null, 'all']]) {
+      ctx.localStorage.getItem = () => saved;
+      assert.strictEqual(ctx.window.savedStatusFilter('k'), want, String(saved));
+    }
+  });
   test('node: repeater with only an advert falls back to advert freshness (stale at 80h)', () =>
     assert.strictEqual(getNodeStatus({
       role: 'repeater', last_seen: iso(80 * H)
@@ -1547,6 +1582,7 @@ console.log('\n=== nodes.js: isAdvertMessage ===');
   ctx.ROLE_STYLE = {};
   ctx.TYPE_COLORS = {};
   ctx.getNodeStatus = () => 'active';
+  ctx.window.savedStatusFilter = () => 'all';
   ctx.getHealthThresholds = () => ({ staleMs: 600000, degradedMs: 1800000, silentMs: 86400000 });
   ctx.timeAgo = () => '1m ago';
   ctx.truncate = (s) => s;
@@ -1635,6 +1671,8 @@ console.log('\n=== nodes.js: WS handler runtime behavior ===');
       }
       return domElements[id];
     }
+    getEl('nodeLoraFilter').options = [{ value: '' }, { value: 'differs' }];
+    getEl('nodesBody').contains = () => false;
     ctx.document.getElementById = getEl;
     ctx.document.querySelectorAll = () => [];
     ctx.document.addEventListener = () => {};
@@ -1645,6 +1683,7 @@ console.log('\n=== nodes.js: WS handler runtime behavior ===');
     ctx.ROLE_STYLE = {};
     ctx.TYPE_COLORS = {};
     ctx.getNodeStatus = () => 'active';
+    ctx.window.savedStatusFilter = () => 'all';
     ctx.getHealthThresholds = () => ({ staleMs: 600000, degradedMs: 1800000, silentMs: 86400000 });
     ctx.timeAgo = () => '1m ago';
     ctx.truncate = (s) => s;
@@ -1664,8 +1703,19 @@ console.log('\n=== nodes.js: WS handler runtime behavior ===');
 
     // Track API calls and cache invalidation
     let apiCallCount = 0;
+    let nodeListFetches = 0;
     const invalidatedPaths = [];
-    ctx.api = () => { apiCallCount++; return Promise.resolve({ nodes: [{ public_key: 'abc123def456ghij', name: 'TestNode', role: 'repeater', advert_count: 1 }], counts: { repeaters: 1 } }); };
+    ctx.api = async url => {
+      apiCallCount++;
+      if (url === '/nodes/clock-skew') return [];
+      if (url === '/rf-params') return { enabled: false };
+      if (url.startsWith('/nodes?')) nodeListFetches++;
+      const name = nodeListFetches > 1 ? 'RefreshedNode' : 'TestNode';
+      return {
+        nodes: [{ public_key: 'abc123def456ghij', name, role: 'repeater', advert_count: 1 }],
+        counts: { repeaters: 1 }, has_more: false,
+      };
+    };
     ctx.invalidateApiCache = (path) => { invalidatedPaths.push(path); };
 
     // WS listener system (real debouncedOnWS from app.js, using our controllable setTimeout)
@@ -1695,6 +1745,7 @@ console.log('\n=== nodes.js: WS handler runtime behavior ===');
     let pageMod = null;
     ctx.registerPage = (name, handlers) => { pageMod = handlers; };
 
+    loadInCtx(ctx, 'public/rf-params.js');
     loadInCtx(ctx, 'public/nodes.js');
 
     // Create a mock app element and call init()
@@ -1715,14 +1766,21 @@ console.log('\n=== nodes.js: WS handler runtime behavior ===');
     };
   }
 
-  test('ADVERT packet triggers node list refresh via WS handler', () => {
+  test('ADVERT packet triggers node list refresh via WS handler', async () => {
     const env = makeNodesWsSandbox();
+    await new Promise(resolve => setImmediate(resolve));
+    const tbody = env.domElements.nodesBody;
+    assert.match(tbody.innerHTML, /TestNode/, 'initial load should render the node');
+    env.resetCounters();
     env.sendWS({ type: 'packet', data: { packet: { payload_type: 4 } } });
     assert.strictEqual(env.timers.length, 1, 'debounce timer should be queued');
     assert.strictEqual(env.timers[0].ms, 5000, 'debounce should be 5000ms');
     env.fireTimers();
     assert.ok(env.getInvalidated().includes('/nodes'), 'should invalidate /nodes cache');
     assert.ok(env.getApiCalls() > 0, 'should call api() to re-fetch nodes');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(tbody.innerHTML, /RefreshedNode/, 'WS refresh should render the updated node');
+    assert.doesNotMatch(tbody.innerHTML, /TestNode/, 'WS refresh should replace the initial row');
   });
 
   test('non-ADVERT packet does NOT trigger refresh', () => {
@@ -1755,8 +1813,9 @@ console.log('\n=== nodes.js: WS handler runtime behavior ===');
     assert.ok(env.getApiCalls() > 0, 'api called because _allNodes was reset to null');
   });
 
-  test('ADVERT for known node upserts in-place without API fetch', () => {
+  test('ADVERT for known node upserts in-place without API fetch', async () => {
     const env = makeNodesWsSandbox();
+    await new Promise(resolve => setImmediate(resolve));
     // Pre-populate _allNodes with a known node
     assert.ok(typeof env.ctx.window._nodesSetAllNodes === 'function', '_nodesSetAllNodes must be exposed');
     env.ctx.window._nodesSetAllNodes([
@@ -1775,12 +1834,14 @@ console.log('\n=== nodes.js: WS handler runtime behavior ===');
       }
     });
     env.fireTimers();
+    await new Promise(resolve => setImmediate(resolve));
 
     assert.strictEqual(env.getApiCalls(), 0, 'known node upsert must NOT trigger API fetch');
     assert.strictEqual(env.getInvalidated().length, 0, 'no cache invalidation for known node upsert');
     const nodes = env.ctx.window._nodesGetAllNodes();
     assert.ok(nodes, '_nodesGetAllNodes must be exposed');
     assert.strictEqual(nodes[0].name, 'NewName', 'name must be updated in place');
+    assert.match(env.domElements.nodesBody.innerHTML, /NewName/, 'WS update should render the new name');
     assert.strictEqual(nodes[0].lat, 50.85, 'lat must be updated in place');
     assert.strictEqual(nodes[0].lon, 4.35, 'lon must be updated in place');
     assert.strictEqual(nodes[0].last_seen, '2024-06-01T12:00:00Z', 'last_seen must be updated from packet timestamp');
@@ -2193,8 +2254,10 @@ console.log('\n=== Relay airtime advert labels ===');
   ctx.getComputedStyle = () => ({ getPropertyValue: () => '' });
   ctx.esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
   const source = fs.readFileSync(REPO_ROOT + '/public/analytics.js', 'utf8');
-  vm.runInContext(source.replace("  registerPage('analytics',", "  window.testRelayRenderer = renderRelayAirtimeDumbbell;\n  registerPage('analytics',"), ctx);
-  const render = ctx.window.testRelayRenderer;
+  vm.runInContext(source.replace("  registerPage('analytics',", `
+    window.testRenderers = { renderRelayAirtimeDumbbell, renderOverview, renderRF, histogram };
+    registerPage('analytics',`), ctx);
+  const { renderRelayAirtimeDumbbell: render, renderOverview, renderRF, histogram } = ctx.window.testRenderers;
   const rows = [
     { payload_type: 'ADVERT', type: 4, advert_kind: 'flood', count: 1, count_pct: 20, score: 100, airtime_pct: 33.333 },
     { payload_type: 'ADVERT', type: 4, advert_kind: 'zero_hop', count: 1, count_pct: 20, score: 0, airtime_pct: 0 },
@@ -2229,6 +2292,46 @@ console.log('\n=== Relay airtime advert labels ===');
     assert.ok(!html.includes('all packets direct'), 'flood adverts can have no resolved relays');
     assert.ok(render({ rows: [] }).includes('No relay-airtime data'));
   });
+
+  console.log('\n=== analytics.js: missing signal readings (#2693) ===');
+  for (const values of [[0], [0, 0], [-90, -90]]) {
+    test(`Legacy RF histogram counts [${values}] in the first bucket`, () => {
+      const { buckets } = histogram(values, 20, 'currentColor');
+      assert.strictEqual(buckets[0], values.length);
+      assert.strictEqual(buckets.reduce((sum, count) => sum + count, 0), values.length);
+    });
+  }
+  // Both summaries are zero-filled. Only the samples distinguish measured zero from no reading.
+  const stats = { min: 0, max: 0, avg: 0, median: 0, stddev: 0 };
+  const empty = { bins: [], min: 0, max: 0 };
+  const zero = { bins: [{ x: 0, w: 0.05, count: 1 }], min: 0, max: 0 };
+  for (const [format, missing, measured] of [['histogram', empty, zero], ['raw array', [], [0]]]) {
+    for (const noSnr of [true, false]) {
+      const rfData = {
+        totalTransmissions: 7, totalPackets: noSnr ? 0 : 1, packetsPerHour: [], payloadTypes: [],
+        snr: stats, rssi: stats, snrValues: noSnr ? missing : measured, rssiValues: noSnr ? measured : missing,
+        scatterData: [], snrByType: [], signalOverTime: [], packetSizes: empty,
+      };
+      const absent = noSnr ? 'SNR' : 'RSSI';
+      const reading = noSnr ? '0 dBm' : '0.0 dB';
+      test(`Overview omits missing ${absent} average and range, keeps ${reading} (${format})`, () => {
+        const el = {};
+        renderOverview(el, { rfData, topoData: { hopDistribution: [] }, chanData: {} });
+        const cards = el.innerHTML.split('class="stat-card"');
+        const card = cards.find(c => c.includes(noSnr ? 'Avg Receive SNR' : 'Avg RSSI'));
+        assert.doesNotMatch(card.replace(/<[^>]*>/g, ''), /\d/);
+        const measuredCard = cards.find(c => c.includes(noSnr ? 'Avg RSSI' : 'Avg Receive SNR'));
+        assert.strictEqual(measuredCard.match(/class="stat-value">([^<]*)</)[1], reading);
+      });
+      test(`RF omits missing ${absent} statistics, keeps ${reading} (${format})`, () => {
+        const el = {};
+        renderRF(el, rfData);
+        const text = el.innerHTML.replace(/<[^>]*>/g, '');
+        assert.doesNotMatch(text, noSnr ? /\d dB\b/ : /\d dBm\b/);
+        assert.ok(text.includes('Mean: ' + reading));
+      });
+    }
+  }
 }
 // ===== ANALYTICS.JS: Channel Sort =====
 console.log('\n=== analytics.js: sortChannels ===');
@@ -2564,6 +2667,24 @@ console.log('\n=== analytics.js: rfNFColumnChart ===');
     const reboots = [new Date('2024-01-01T00:30:00Z').getTime()];
     const svg = rfNFColumnChart(data, 700, 180, reboots);
     assert.ok(svg.includes('reboot'), 'should render reboot marker');
+  });
+
+  const rfDetailTimeRange = ctx2.window._analyticsRfDetailTimeRange;
+  test('a reboot in the newest hourly bucket is on the shared axis and drawn', () => {
+    // At 1h the metrics carry hour labels, the reboot its raw sample time.
+    const metrics = [{ timestamp: '2024-01-01T10:00:00Z' }, { timestamp: '2024-01-01T11:00:00Z' }];
+    const reboots = [new Date('2024-01-01T11:25:00Z').getTime()];
+    const r = rfDetailTimeRange(metrics, reboots);
+    assert.strictEqual(r.minT, new Date('2024-01-01T10:00:00Z').getTime());
+    assert.strictEqual(r.maxT, reboots[0]);
+    const data = [{ t: '2024-01-01T10:00:00Z', v: -105 }, { t: '2024-01-01T11:00:00Z', v: -95 }];
+    const svg = rfNFColumnChart(data, 700, 180, reboots, r.minT, r.maxT);
+    assert.ok(svg.includes('>reboot<'), 'the 11:25 reboot marker must be drawn');
+  });
+
+  test('without reboots the axis spans the metric timestamps', () => {
+    const r = rfDetailTimeRange([{ timestamp: '2024-01-01T10:00:00Z' }, { timestamp: '2024-01-01T12:00:00Z' }], []);
+    assert.strictEqual(r.maxT - r.minT, 2 * 3600 * 1000);
   });
 }
 
@@ -3940,6 +4061,7 @@ console.log('\n=== channels.js: formatHashHex (issue #465) ===');
     const match = chSource.match(/function formatHashHex\(hash\)\s*\{[^}]+\}/);
     assert.ok(match, 'should extract formatHashHex');
     const ctx = vm.createContext({});
+    loadApiBase(ctx);
     vm.runInContext(match[0], ctx);
     const fmt = vm.runInContext('formatHashHex', ctx);
     assert.strictEqual(fmt(10), '0x0A');
@@ -4433,10 +4555,9 @@ console.log('\n=== nodes.js: syncClaimedToFavorites ===');
   });
 }
 
-// ===== NODES.JS: renderNodeTimestampHtml / renderNodeTimestampText =====
-console.log('\n=== nodes.js: renderNodeTimestampHtml / renderNodeTimestampText ===');
+// ===== NODES.JS: renderNodeTimestampHtml =====
+console.log('\n=== nodes.js: renderNodeTimestampHtml ===');
 {
-  
   test('renderNodeTimestampHtml returns HTML with tooltip', () => {
     const ctx = makeNodesSandbox();
     const d = new Date(Date.now() - 300000).toISOString();
@@ -4458,25 +4579,73 @@ console.log('\n=== nodes.js: renderNodeTimestampHtml / renderNodeTimestampText =
     assert.ok(html.includes('—'), 'null should produce dash');
   });
 
-  test('renderNodeTimestampText returns plain text', () => {
+  test('renderNodeTimestampHtml falls back to relative text without the shared renderer', () => {
     const ctx = makeNodesSandbox();
+    ctx.renderTimestampHtml = undefined;
     const d = new Date(Date.now() - 300000).toISOString();
-    const text = ctx.window._nodesRenderNodeTimestampText(d);
-    assert.ok(!text.includes('<'), 'should be plain text, not HTML');
-    assert.ok(text.includes('5m ago') || text.includes('ago') || /^\d{4}/.test(text), 'should be a readable timestamp');
+    assert.strictEqual(ctx.window._nodesRenderNodeTimestampHtml(d), '5m ago');
   });
 
-  test('renderNodeTimestampText handles null', () => {
+  test('renderNodeTimestampHtml shows a dash for null and valid timestamps when both formatters are missing', () => {
     const ctx = makeNodesSandbox();
-    const text = ctx.window._nodesRenderNodeTimestampText(null);
-    assert.strictEqual(text, '—');
+    ctx.renderTimestampHtml = undefined;
+    ctx.timeAgo = undefined;
+    assert.strictEqual(ctx.window._nodesRenderNodeTimestampHtml(null), '—');
+    assert.strictEqual(ctx.window._nodesRenderNodeTimestampHtml('2024-01-02T03:04:05.000Z'), '—');
+  });
+}
+
+// #2405: run the real tablet selection/fetch/render glue with divergent dates.
+console.log('\n=== nodes.js: tablet Last Heard (#2405) ===');
+{
+  const now = Date.parse('2025-06-10T12:00:00Z');
+  const old = '2025-06-06T12:00:00Z', recent = '2025-06-10T11:55:00Z';
+  const newer = '2025-06-10T11:58:00Z', future = '2025-06-10T12:02:00Z';
+  const cases = [
+    { name: 'newer health evidence wins', health: recent, expected: recent },
+    { name: 'newer node evidence wins', node: { last_heard: newer }, health: recent, expected: newer },
+    { name: 'newer advert wins', node: { last_seen: newer }, health: recent, expected: newer },
+    { name: 'missing health falls back to node', node: { last_heard: recent }, health: null, expected: recent },
+    { name: 'missing node dates use health', node: { last_heard: null, last_seen: null }, health: recent, expected: recent },
+    { name: 'invalid health falls back to node', node: { last_heard: recent }, health: 'not-a-date', expected: recent },
+    { name: 'invalid node date uses valid health', node: { last_heard: 'not-a-date' }, health: recent, expected: recent },
+    { name: 'all invalid dates stay unknown', node: { last_heard: 'not-a-date', last_seen: 'not-a-date' }, health: 'not-a-date', expected: null },
+    { name: 'future health preserves the clock warning', health: future, expected: future },
+    { name: 'ambiguous relay cannot refresh old certain evidence', node: { last_relayed: newer }, health: old, expected: old },
+    { name: 'ambiguous relay alone stays unknown', node: { last_heard: null, last_seen: null, last_relayed: newer }, health: null, expected: null },
+  ];
+  for (const c of cases) test('tablet Last Heard: ' + c.name, async () => {
+    const ctx = makeNodesSandbox();
+    ctx.Date = class extends Date { static now() { return now; } };
+    ctx.localStorage.setItem('meshcore-timestamp-mode', 'ago');
+    ctx.localStorage.setItem('meshcore-timestamp-timezone', 'utc');
+    ctx.window.innerWidth = 800;
+    ctx.history = { replaceState: () => {} };
+    const panel = { innerHTML: '', querySelector: () => ({ addEventListener: () => {} }) };
+    ctx.window.SlideOver = { shouldUse: () => true, open: () => panel };
+    const node = { public_key: 'ab'.repeat(32), role: 'repeater', last_seen: old, last_heard: old, ...c.node };
+    const calls = [];
+    ctx.api = async url => {
+      calls.push(url);
+      if (url === '/rf-params') return { enabled: false };
+      if (url.endsWith('/health')) return c.health === null ? null : { stats: { lastHeard: c.health } };
+      return { node, recentAdverts: [] };
+    };
+    const source = fs.readFileSync('public/nodes.js', 'utf8');
+    vm.runInContext(source.replace('  // Test hooks',
+      '  window.testSelectNode = selectNode;\n  // Test hooks'), ctx);
+    await ctx.window.testSelectNode(node.public_key);
+    assert.deepStrictEqual(calls.sort(), ['/nodes/' + node.public_key, '/nodes/' + node.public_key + '/health', '/rf-params'].sort(), 'reuse the existing detail requests');
+    const heard = panel.innerHTML.match(/<dt>Last Heard<\/dt><dd>([\s\S]*?)<\/dd>/);
+    assert.ok(heard, 'tablet must render Last Heard: ' + panel.innerHTML);
+    assert.strictEqual(heard[1], ctx.renderTimestampHtml(c.expected));
   });
 }
 
 // #2309: exercise the real side-panel renderer, not a copied formatter.
 console.log('\n=== nodes.js: preview metadata (#2309) ===');
 {
-  function renderPreview(overrides, relayActiveMs, now) {
+  function renderPreview(overrides, relayActiveMs, now, healthData = { stats: {} }) {
     const ctx = makeNodesSandbox();
     if (relayActiveMs !== undefined) ctx.HEALTH_THRESHOLDS.relayActiveMs = relayActiveMs;
     if (now !== undefined) ctx.Date = class extends Date { static now() { return now; } };
@@ -4488,7 +4657,7 @@ console.log('\n=== nodes.js: preview metadata (#2309) ===');
       last_seen: '2020-01-01T00:00:00Z', hash_size: 2, ...overrides,
     };
     const panel = { innerHTML: '', querySelector: () => null };
-    ctx.window.testRenderNodeDetail(panel, { node, recentAdverts: [], healthData: { stats: {} } });
+    ctx.window.testRenderNodeDetail(panel, { node, recentAdverts: [], healthData });
     const value = label => {
       const match = panel.innerHTML.match(new RegExp('<dt[^>]*>' + label + '(?: <span[\\s\\S]*?</span>)?</dt><dd[^>]*>([\\s\\S]*?)</dd>'));
       return match ? match[1] : null;
@@ -4507,6 +4676,12 @@ console.log('\n=== nodes.js: preview metadata (#2309) ===');
     assert.match(renderPreview({ traffic_share_score: '0.125' }).value('Traffic share') || '', /12\.5%/);
     assert.match(renderPreview({ traffic_share_score: null, usefulness_score: '0.25' }).value('Traffic share') || '', /25\.0%/);
   });
+  test('traffic share is a lower bound and gets no verdict', () => {
+    for (const s of [0.02, 0.2, 0.5, 0.9]) {
+      const v = renderPreview({ traffic_share_score: s }).value('Traffic share');
+      assert.doesNotMatch(v, /Critical|Valuable|Moderate|Marginal|Redundant/);
+    }
+  });
   test('traffic-share help defines traffic and its Bridge distinction without stale planning claims', () => {
     const { html } = renderPreview({ traffic_share_score: 0.5 });
     assert.match(html, /non-advert mesh traffic/);
@@ -4524,11 +4699,10 @@ console.log('\n=== nodes.js: preview metadata (#2309) ===');
     assert.strictEqual(value('Traffic share'), null);
     assert.match(value('Hash Prefix') || '', /ABCD.*\(2-byte\)/);
   });
-  test('relay attribution does not promote an uncertain node to alive or active', () => {
+  test('a relay time does not promote a silent node to alive or active', () => {
     const { value, status } = renderPreview({ last_relayed: new Date().toISOString(), relay_active: true, relay_count_1h: 0, relay_count_24h: '7' });
-    assert.strictEqual(status, 'uncertain');
-    assert.match(value('Last Relayed') || '', /attributed relay/i);
-    assert.match(value('Last Relayed'), /0 relays\/hr, 7 relays\/24h/);
+    assert.strictEqual(status, 'stale');
+    assert.match(value('Last Relayed') || '', /0 relays\/hr, 7 relays\/24h/);
     assert.doesNotMatch(value('Last Relayed'), /alive|actively relaying/i);
     assert.match(value('Last Relayed'), /class="timestamp-text" title="[^"]+"/);
   });
@@ -4537,6 +4711,54 @@ console.log('\n=== nodes.js: preview metadata (#2309) ===');
     assert.match(value('Last Relayed') || '', /never observed as relay hop/);
     assert.match(value('Last Relayed'), /— relays\/hr, 0 relays\/24h/);
     assert.doesNotMatch(value('Last Relayed'), /alive|actively relaying/i);
+  });
+  test('node counts group exact numbers and numeric strings without compact rounding', () => {
+    for (const asInput of [n => n, String]) {
+      const { value, html } = renderPreview({
+        relay_count_1h: asInput(34255), relay_count_24h: asInput(1234567),
+      }, undefined, undefined, {
+        stats: { totalTransmissions: asInput(12345), totalPackets: 2, packetsToday: asInput(1234) },
+        observers: [{ observer_name: 'Count fixture', packetCount: asInput(34255) }],
+      });
+      assert.ok(html.includes('</button></dt><dd>' + (12345).toLocaleString() + '</dd>'), 'Total Packets must group the preferred transmission count');
+      assert.strictEqual(value('Packets Today \\(UTC\\)'), (1234).toLocaleString());
+      assert.ok(html.includes((34255).toLocaleString() + ' pkts'), 'observer packet count must be grouped');
+      assert.ok(value('Last Relayed').includes((34255).toLocaleString() + ' relays/hr, ' + (1234567).toLocaleString() + ' relays/24h'));
+    }
+  });
+  test('count formatting retains zero and small counts', () => {
+    for (const raw of [0, '0', -0, '-0']) {
+      const { value } = renderPreview({ relay_count_1h: raw, relay_count_24h: 7 });
+      assert.ok(value('Last Relayed').includes('0 relays/hr, 7 relays/24h'));
+      assert.ok(!value('Last Relayed').includes('-0 relays/hr'), 'negative zero must retain its previous zero display');
+    }
+  });
+  for (const [scenario, node, stats, want] of [
+    ['keeps both health counts at zero despite historical adverts', { advert_count: 9 }, { totalTransmissions: 0, totalPackets: 0 }, '0'],
+    ['defaults to zero without any count', {}, {}, '0'],
+    ['uses adverts without health counts', { advert_count: 7 }, {}, '7'],
+    ['uses legacy packets without transmissions', { advert_count: 9 }, { totalPackets: '7' }, '7'],
+    ['keeps zero legacy packets', { advert_count: 9 }, { totalPackets: 0 }, '0'],
+    ['accepts legacy packets for null transmissions', { advert_count: 9 }, { totalTransmissions: null, totalPackets: 7 }, '7'],
+    ['prefers zero transmissions to legacy packets', { advert_count: 9 }, { totalTransmissions: 0, totalPackets: 7 }, '0'],
+    ['treats a string zero like a numeric zero', { advert_count: 9 }, { totalTransmissions: '0', totalPackets: 7 }, '0'],
+    ['shows a dash for negative transmissions despite legacy packets and adverts', { advert_count: 9 }, { totalTransmissions: -1, totalPackets: 7 }, '—'],
+    ['shows a dash for unsafe legacy packets despite adverts', { advert_count: 9 }, { totalPackets: Number.MAX_SAFE_INTEGER + 1 }, '—'],
+    ['shows a dash for a malformed advert count', { advert_count: 'bad' }, {}, '—'],
+  ]) {
+    test('#2688 preview Total Packets ' + scenario, () => {
+      const { value } = renderPreview(node, undefined, undefined, { stats });
+      assert.strictEqual(value('<button[^>]*>Total Packets[\\s\\S]*?</button>'), want);
+      assert.strictEqual(value('Packets Today \\(UTC\\)'), '0');
+    });
+  }
+  test('invalid and unsafe relay counts remain missing rather than becoming rounded counts', () => {
+    for (const raw of [undefined, null, '', ' ', 'bad', Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, true, {}]) {
+      const { value } = renderPreview({ relay_count_1h: raw, relay_count_24h: 0 });
+      assert.ok(value('Last Relayed').includes('— relays/hr, 0 relays/24h'), String(raw));
+    }
+    const { value } = renderPreview({ relay_count_1h: Number.MAX_SAFE_INTEGER, relay_count_24h: '7' });
+    assert.ok(value('Last Relayed').includes(Number.MAX_SAFE_INTEGER.toLocaleString() + ' relays/hr, 7 relays/24h'));
   });
   test('certain relay evidence restores the green mark for repeaters and rooms only', () => {
     const now = Date.parse('2026-10-26T12:00:00Z');
@@ -4559,11 +4781,10 @@ console.log('\n=== nodes.js: preview metadata (#2309) ===');
     assert.match(renderPreview({ last_certain_relay: new Date(now - 23 * hour).toISOString() }, undefined, now).value('Last Relayed'), /actively relaying/);
     assert.doesNotMatch(renderPreview({ last_certain_relay: new Date(now - 24 * hour).toISOString() }, undefined, now).value('Last Relayed'), /actively relaying/);
   });
-  test('absent or invalid certainty never falls back to attributed relay activity', () => {
+  test('an absent or invalid certain relay never shows the active mark', () => {
     for (const evidence of [undefined, null, '', 'bad-date', 0, true, {}, '<img src=x onerror="bad()">']) {
       const { value } = renderPreview({ last_certain_relay: evidence, last_relayed: new Date().toISOString(), relay_active: true });
       assert.doesNotMatch(value('Last Relayed'), /alive|idle|actively relaying|<img|onerror=/i, String(evidence));
-      assert.match(value('Last Relayed'), /attributed relay observation/);
     }
   });
   test('hash size strings format consistently, missing and malformed sizes stay unknown', () => {
@@ -4571,6 +4792,41 @@ console.log('\n=== nodes.js: preview metadata (#2309) ===');
     for (const size of [null, 0, -1, 1.5, '<img src=x>']) {
       assert.strictEqual(renderPreview({ hash_size: size }).value('Hash Prefix'), 'Unknown');
     }
+  });
+  for (const size of [1, '1']) {
+    test('one-byte repeater prefix links its full key to Prefix Tool (' + typeof size + ')', () => {
+      const key = 'aBcDeF01'.repeat(8);
+      const value = renderPreview({ public_key: key, hash_size: size }).value('Hash Prefix');
+      assert.match(value, /<code[^>]*>AB<\/code> \(1-byte\)/);
+      const link = value.match(/<a\b[^>]*href="([^"]+)"[^>]*>Inspect in Prefix Tool<\/a>/);
+      assert.ok(link, 'known one-byte repeater must offer Inspect in Prefix Tool');
+      assert.strictEqual(link[1], '#/analytics?tab=prefix-tool&amp;prefix=' + key);
+      assert.doesNotMatch(value, /collision|other nodes/i, 'navigation must not assert a collision');
+    });
+  }
+  test('Prefix Tool action requires a known one-byte size and a repeater', () => {
+    for (const size of [undefined, null, '', ' ', 'bad', '<img src=x>', false, true, {}, [], NaN, Infinity, -1, 0, 1.5, 2, '2', 3, 4]) {
+      assert.doesNotMatch(renderPreview({ hash_size: size }).value('Hash Prefix'), /<a\b|Inspect in Prefix Tool/, 'size=' + String(size));
+    }
+    for (const role of [undefined, '', 'room', 'companion', 'sensor', 'Repeater', 'unknown']) {
+      assert.doesNotMatch(renderPreview({ role, hash_size: 1 }).value('Hash Prefix'), /<a\b|Inspect in Prefix Tool/, 'role=' + String(role));
+    }
+  });
+  test('Prefix Tool action rejects incomplete and non-hex public keys', () => {
+    for (const key of ['', 'ab', 'ab'.repeat(31), 'a'.repeat(63), 'a'.repeat(65), 'g'.repeat(64), 'ab'.repeat(31) + '"><']) {
+      const value = renderPreview({ public_key: key, hash_size: 1 }).value('Hash Prefix');
+      assert.doesNotMatch(value, /<a\b|Inspect in Prefix Tool/, 'key=' + key);
+    }
+    assert.match(renderPreview({ public_key: '<"' + 'a'.repeat(62), hash_size: 1 }).value('Hash Prefix'), /&lt;&quot;<\/code> \(1-byte\)/);
+  });
+  test('one-byte inspection link preserves the escaped variation marker', () => {
+    const bad = '"><img src=x onerror="bad()">';
+    const value = renderPreview({ hash_size: 1, hash_size_inconsistent: true, hash_sizes_seen: [1, bad] }).value('Hash Prefix');
+    assert.match(value, /<code[^>]*>AB<\/code> \(1-byte\)/);
+    assert.match(value, /title="Seen: 1, &quot;&gt;&lt;img src=x onerror=&quot;bad\(\)&quot;&gt;-byte"/);
+    assert.match(value, /<\/svg>varies<\/span>/);
+    assert.doesNotMatch(value, /<img/);
+    assert.match(value, />Inspect in Prefix Tool<\/a>/);
   });
   test('relay counts and hash-size tooltip text cannot inject markup', () => {
     const bad = '"><img src=x onerror="bad()">';
@@ -5283,6 +5539,7 @@ console.log('\n=== app.js: routeTypeName/payloadTypeName edge cases ===');
   const helperSource = fs.readFileSync('public/packet-helpers.js', 'utf8');
   const helperCtx = { window: {}, JSON, Array, Object, console, process };
   vm.createContext(helperCtx);
+  loadApiBase(helperCtx);
   vm.runInContext(helperSource, helperCtx);
   const getParsedPath = helperCtx.window.getParsedPath;
   const getParsedDecoded = helperCtx.window.getParsedDecoded;
@@ -5458,6 +5715,7 @@ console.log('\n=== app.js: routeTypeName/payloadTypeName edge cases ===');
 
   const helperSource = fs.readFileSync('public/packet-helpers.js', 'utf8');
   const ctx = vm.createContext({ window: {}, console, JSON, Array, Object });
+  loadApiBase(ctx);
   vm.runInContext(helperSource, ctx);
   const getParsedPath = ctx.window.getParsedPath;
   const getParsedDecoded = ctx.window.getParsedDecoded;
@@ -5977,6 +6235,7 @@ console.log('\n=== packets.js: buildFieldTable transport offsets (#765) ===');
   ftCtx.getPathLenOffset = (rt) => ftCtx.isTransportRoute(rt) ? 5 : 1;
   ftCtx.window.getPathLenOffset = ftCtx.getPathLenOffset;
   ftCtx.pathHashSize = ftCtx.window.pathHashSize = realPathHashSize();
+  ftCtx.packetAnomaly = ftCtx.window.packetAnomaly = realAppHelper('packetAnomaly');
   loadInCtx(ftCtx, 'public/packets.js');
   const { buildFieldTable, fieldRow } = ftCtx.window._packetsTestAPI;
 
@@ -5992,26 +6251,26 @@ console.log('\n=== packets.js: buildFieldTable transport offsets (#765) ===');
     assert.ok(html.includes('>1<') || html.includes('data-offset="1"'),
       'FLOOD: Path Length row should reference byte offset 1');
     // Should NOT contain transport codes
-    assert.ok(!html.includes('Next Hop'), 'FLOOD: should not show Next Hop transport');
-    assert.ok(!html.includes('Last Hop'), 'FLOOD: should not show Last Hop transport');
+    assert.ok(!html.includes('Scope Code'), 'FLOOD: should not show Scope Code');
+    assert.ok(!html.includes('Code 2'), 'FLOOD: should not show Code 2');
   });
 
   test('TRANSPORT_FLOOD (route_type=0): transport codes at bytes 1-4, path_length at byte 5', () => {
-    // header=0x04 (route_type=0, payload=1), next_hop=1122, last_hop=3344, path_length=0x41
+    // header=0x04 (route_type=0, payload=1), scope code=1122, code 2=3344, path_length=0x41
     const raw = makeHex([0x04, 0x11, 0x22, 0x33, 0x44, 0x41, 0xAA, 0xBB]);
     const pkt = { raw_hex: raw, route_type: 0, payload_type: 1 };
     const html = buildFieldTable(pkt, {}, [], {});
     // Transport codes should appear
-    assert.ok(html.includes('Next Hop'), 'TRANSPORT_FLOOD: should show Next Hop');
-    assert.ok(html.includes('Last Hop'), 'TRANSPORT_FLOOD: should show Last Hop');
+    assert.ok(html.includes('Scope Code'), 'TRANSPORT_FLOOD: should show Scope Code');
+    assert.ok(html.includes('Code 2'), 'TRANSPORT_FLOOD: should show Code 2');
     // Path Length should be at offset 5, not 1
     // Check that Path Length row does NOT show offset 1
     const pathLenMatch = html.match(/Path Length/);
     assert.ok(pathLenMatch, 'TRANSPORT_FLOOD: should have Path Length row');
     // The field table renders offset in first <td>. Check transport codes come before path length
-    const nextHopIdx = html.indexOf('Next Hop');
+    const scopeIdx = html.indexOf('Scope Code');
     const pathLenIdx = html.indexOf('Path Length');
-    assert.ok(nextHopIdx < pathLenIdx,
+    assert.ok(scopeIdx < pathLenIdx,
       'TRANSPORT_FLOOD: transport codes should appear before Path Length in table order');
   });
 
@@ -6019,11 +6278,11 @@ console.log('\n=== packets.js: buildFieldTable transport offsets (#765) ===');
     const raw = makeHex([0x0F, 0x11, 0x22, 0x33, 0x44, 0x41]);
     const pkt = { raw_hex: raw, route_type: 3, payload_type: 3 };
     const html = buildFieldTable(pkt, {}, [], {});
-    assert.ok(html.includes('Next Hop'), 'TRANSPORT_DIRECT: should show Next Hop');
-    assert.ok(html.includes('Last Hop'), 'TRANSPORT_DIRECT: should show Last Hop');
-    const nextHopIdx = html.indexOf('Next Hop');
+    assert.ok(html.includes('Scope Code'), 'TRANSPORT_DIRECT: should show Scope Code');
+    assert.ok(html.includes('Code 2'), 'TRANSPORT_DIRECT: should show Code 2');
+    const scopeIdx = html.indexOf('Scope Code');
     const pathLenIdx = html.indexOf('Path Length');
-    assert.ok(nextHopIdx < pathLenIdx,
+    assert.ok(scopeIdx < pathLenIdx,
       'TRANSPORT_DIRECT: transport codes should appear before Path Length');
   });
 
@@ -6031,14 +6290,14 @@ console.log('\n=== packets.js: buildFieldTable transport offsets (#765) ===');
     const raw = makeHex([0x04, 0x11, 0x22, 0x33, 0x44, 0x41, 0xAA, 0xBB]);
     const pkt = { raw_hex: raw, route_type: 0, payload_type: 1 };
     const html = buildFieldTable(pkt, {}, [], {});
-    // Order: Header (0) → Next Hop (1) → Last Hop (3) → Path Length (5)
+    // Order: Header (0) → Scope Code (1) → Code 2 (3) → Path Length (5)
     const headerIdx = html.indexOf('Header Byte');
-    const nextHopIdx = html.indexOf('Next Hop');
-    const lastHopIdx = html.indexOf('Last Hop');
+    const scopeIdx = html.indexOf('Scope Code');
+    const code2Idx = html.indexOf('Code 2');
     const pathLenIdx = html.indexOf('Path Length');
-    assert.ok(headerIdx < nextHopIdx, 'Header should come before Next Hop');
-    assert.ok(nextHopIdx < lastHopIdx, 'Next Hop should come before Last Hop');
-    assert.ok(lastHopIdx < pathLenIdx, 'Last Hop should come before Path Length');
+    assert.ok(headerIdx < scopeIdx, 'Header should come before Scope Code');
+    assert.ok(scopeIdx < code2Idx, 'Scope Code should come before Code 2');
+    assert.ok(code2Idx < pathLenIdx, 'Code 2 should come before Path Length');
   });
 }
 
@@ -6068,6 +6327,7 @@ console.log('\n=== packets.js: buildFieldTable hop count from path_len (#844) ==
   ftCtx.getPathLenOffset = (rt) => ftCtx.isTransportRoute(rt) ? 5 : 1;
   ftCtx.window.getPathLenOffset = ftCtx.getPathLenOffset;
   ftCtx.pathHashSize = ftCtx.window.pathHashSize = realPathHashSize();
+  ftCtx.packetAnomaly = ftCtx.window.packetAnomaly = realAppHelper('packetAnomaly');
   loadInCtx(ftCtx, 'public/packets.js');
   const { buildFieldTable } = ftCtx.window._packetsTestAPI;
 
@@ -6650,6 +6910,7 @@ console.log('\n=== analytics.js: renderCollisionsFromServer collision table ==='
   ctx.ROLE_STYLE = {};
   ctx.TYPE_COLORS = {};
   ctx.getNodeStatus = () => 'active';
+  ctx.window.savedStatusFilter = () => 'all';
   ctx.getHealthThresholds = () => ({ staleMs: 600000, degradedMs: 1800000, silentMs: 86400000 });
   ctx.timeAgo = () => '1m ago';
   ctx.truncate = (s) => s;
@@ -6826,6 +7087,7 @@ console.log('\n=== analytics.js: renderCollisionsFromServer collision table ==='
     sb.self = sb.window;
     sb.globalThis = sb.window;
     const ctx = vm.createContext(sb);
+    loadApiBase(ctx);
     const hopSrc = fs.readFileSync(REPO_ROOT + '/public/hop-display.js', 'utf8');
     vm.runInContext(hopSrc, ctx);
     return ctx;
@@ -6836,7 +7098,6 @@ console.log('\n=== analytics.js: renderCollisionsFromServer collision table ==='
   test('#872: unreliable hop renders warning badge, not strikethrough', () => {
     const html = hopCtx.window.HopDisplay.renderHop('AABB', {
       name: 'TestNode', pubkey: 'pk123', unreliable: true,
-      ambiguous: false, conflicts: [], globalFallback: false,
     }, {});
     // Must contain unreliable warning badge button
     assert.ok(html.includes('hop-unreliable-btn'), 'should have unreliable badge button');
@@ -6851,7 +7112,6 @@ console.log('\n=== analytics.js: renderCollisionsFromServer collision table ==='
   test('#872: reliable hop does NOT render unreliable badge', () => {
     const html = hopCtx.window.HopDisplay.renderHop('CCDD', {
       name: 'GoodNode', pubkey: 'pk456', unreliable: false,
-      ambiguous: false, conflicts: [], globalFallback: false,
     }, {});
     assert.ok(!html.includes('hop-unreliable-btn'), 'should not have unreliable badge');
   });
@@ -6975,6 +7235,7 @@ console.log('\n=== roles.js: Map Tile Config Parsing ===');
   };
   sb.window.document = sb.document; sb.self = sb.window; sb.globalThis = sb.window;
   const ctx1504 = vm.createContext(sb);
+  loadApiBase(ctx1504);
   vm.runInContext(fs.readFileSync(REPO_ROOT + '/public/hop-display.js', 'utf8'), ctx1504);
   const HD = ctx1504.window.HopDisplay;
 
@@ -7473,8 +7734,8 @@ console.log('\n=== analytics.js: filtered role breakdown ===');
     loadInCtx(ctx, 'public/app.js');
     const selection = { region: 'SJC', area: '', nodes: [] };
     const calls = [];
-    ctx.RegionFilter = { regionQueryString: () => selection.region ? '&region=' + selection.region : '' };
-    ctx.AreaFilter = { areaQueryString: () => selection.area ? '&area=' + selection.area : '' };
+    ctx.RegionFilter = { regionQueryString: () => selection.region ? '&region=' + encodeURIComponent(selection.region) : '' };
+    ctx.AreaFilter = { areaQueryString: () => selection.area ? '&area=' + encodeURIComponent(selection.area) : '' };
     ctx.fetch = async url => {
       calls.push(url);
       const parsed = new URL(url, 'http://localhost');
@@ -7535,6 +7796,41 @@ console.log('\n=== analytics.js: filtered role breakdown ===');
     assertRoleCounts(h.el.innerHTML, {}, 0);
   });
 
+  test('past foreign advert count uses all filtered node pages and no extra requests', async () => {
+    const h = nodesHarness();
+    h.selection.nodes = nodesFor(Array(501).fill('repeater'));
+    Object.assign(h.selection.nodes[0], { foreign: true, lat: 51, lon: 5, advert_count: 17,
+      last_seen: new Date(Date.now() - 45 * 86400000).toISOString() });
+    h.selection.nodes[1].foreign = false;
+    h.selection.nodes[2].foreign = 'true';
+    h.selection.nodes[500].foreign = true; // No position or bulk-health entry.
+
+    async function checkCount(expected, requests) {
+      const before = h.calls.length;
+      await h.render();
+      const label = 'Nodes with a past foreign advert';
+      const cards = h.el.innerHTML.split(/<div class="analytics-stat-card"/);
+      const card = cards.find(part => part.includes(label));
+      assert.ok(card, 'the Nodes tab must show the historical foreign-advert count');
+      const value = card.match(/<div[^>]*>\s*(\d+)\s*<\/div>/);
+      assert.strictEqual(value?.[1], String(expected), 'display the number of flagged nodes');
+      const href = card.match(/href="(#\/map\?[^"]+)"/)[1].replace(/&amp;/g, '&');
+      const params = new URLSearchParams(href.split('?')[1]);
+      assert.equal(params.get('foreign'), 'true');
+      assert.equal(params.get('lastHeard'), 'all', 'the map covers the same historical window as the card');
+      assert.equal(params.get('iata'), h.selection.region || null, 'the link carries the dashboard observer regions');
+      const expectedArea = h.selection.area || (h.selection.region ? null : '__all__');
+      assert.equal(params.get('area'), expectedArea, 'the link carries the dashboard area');
+      assert.strictEqual(h.calls.length - before, requests, 'only the paged nodes and bulk health are fetched');
+    }
+
+    await checkCount(2, 3);
+    Object.assign(h.selection, { region: 'SFO,SJC', area: 'West & River', nodes: [] });
+    await checkCount(0, 2);
+    Object.assign(h.selection, { region: '', area: '' });
+    await checkCount(0, 2);
+  });
+
   test('missing and unfamiliar roles are counted as unknown', async () => {
     const h = nodesHarness();
     h.selection.nodes = nodesFor(['unknown', undefined, null, '', 'future-role', '__proto__', 'constructor', 'toString']);
@@ -7579,6 +7875,7 @@ console.log('\n=== observers.js: healthStatus (configurable thresholds) ===');
     const ctx = { window: {}, Date };
     if (healthThresholds) ctx.window.HEALTH_THRESHOLDS = healthThresholds;
     vm.createContext(ctx);
+    loadApiBase(ctx);
     vm.runInContext(healthStatusSrc + '\n; result = healthStatus(lastSeen);', Object.assign(ctx, { lastSeen, result: null }));
     return ctx.result;
   }
@@ -7638,6 +7935,34 @@ console.log('\n=== node-reach.js: scopeLineHtml (#1865) ===');
   loadInCtx(ctx, 'public/app.js');
   loadInCtx(ctx, 'public/node-reach.js');
   const scopeLineHtml = ctx.__meshcoreReachInternals.scopeLineHtml;
+
+  test('the farthest shown link uses a known distance, including zero', () => {
+    const farthest = ctx.__meshcoreReachInternals.farthestLinkDistanceKm;
+    assert.strictEqual(farthest([{ distance_km: 5 }, { distance_km: null }, { distance_km: 8 }, { distance_km: 3 }]), 8);
+    assert.strictEqual(farthest([{ distance_km: null }, { distance_km: 0 }]), 0);
+  });
+
+  test('an empty list or links with no valid distance have no farthest distance', () => {
+    const farthest = ctx.__meshcoreReachInternals.farthestLinkDistanceKm;
+    assert.strictEqual(farthest([]), null);
+    assert.strictEqual(farthest([{}, { distance_km: null }, { distance_km: -1 }, { distance_km: Infinity }]), null);
+  });
+
+  test('the prefix note follows the configured minimum prefix length', () => {
+    const t = ctx.__meshcoreReachInternals.prefixRangeText;
+    assert.strictEqual(t(undefined), '1, 2 or 3 bytes');
+    assert.strictEqual(t(1), '1, 2 or 3 bytes');
+    assert.strictEqual(t(2), '2 or 3 bytes');
+    assert.strictEqual(t(3), '3 bytes');
+  });
+
+  test('the empty-state prefix wording follows the configured minimum', () => {
+    const t = ctx.__meshcoreReachInternals.uniquePrefixText;
+    assert.strictEqual(t(undefined), '1–3 byte');
+    assert.strictEqual(t(1), '1–3 byte');
+    assert.strictEqual(t(2), '2–3 byte');
+    assert.strictEqual(t(3), '3-byte');
+  });
 
   test('no scope data at all renders nothing', () => {
     assert.strictEqual(scopeLineHtml({}), '');
@@ -8220,5 +8545,53 @@ console.log('\n=== scope-audit.js: transport view (#2142) ===');
 
   test('region suggestions list every carried scope once, sorted', () => {
     assert.deepStrictEqual(Array.from(sa.transportRegions([neverAsked, asked])), ['be', 'fr']);
+  });
+}
+
+console.log('\n=== node SNR: direct reception only ===');
+{
+  // /api/nodes/*/health stats.avgSnr is null when no observer heard the
+  // node's own transmission (direct_heard.go). The UI must say so, never
+  // grade it or print a number.
+  const actx = makeSandbox();
+  actx.getComputedStyle = () => ({ getPropertyValue: () => '' });
+  actx.registerPage = () => {};
+  actx.api = () => Promise.resolve({});
+  actx.RegionFilter = { init: () => {}, onChange: () => {}, regionQueryString: () => '' };
+  actx.onWS = () => {}; actx.offWS = () => {}; actx.connectWS = () => {};
+  actx.invalidateApiCache = () => {}; actx.makeColumnsResizable = () => {}; actx.initTabBar = () => {};
+  actx.IATA_COORDS_GEO = {};
+  loadInCtx(actx, 'public/roles.js');
+  loadInCtx(actx, 'public/app.js');
+  try { loadInCtx(actx, 'public/analytics.js'); } catch (e) { /* page wiring only */ }
+  const cell = actx.window._analyticsDirectSnrCell;
+
+  test('analytics: a direct SNR prints in dB', () => {
+    assert.strictEqual(cell(7.25), '7.3 dB');
+    assert.strictEqual(cell(-3), '-3.0 dB');
+  });
+  test('analytics: no direct reception prints a dash that says why', () => {
+    for (const v of [null, undefined]) {
+      const h = cell(v);
+      assert.ok(h.includes('—') && h.includes('No direct reception'), h);
+    }
+  });
+
+  const hctx = makeSandbox();
+  hctx.registerPage = () => {};
+  loadInCtx(hctx, 'public/home.js');
+  const quality = hctx.window._homeSnrQuality;
+
+  test('home: no direct reception grades n/a in the muted colour, not Poor', () => {
+    for (const v of [null, undefined]) {
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(quality(v))), { label: 'n/a', color: 'var(--text-muted)' });
+    }
+  });
+  test('home: a direct SNR is graded on the existing scale, label and colour together', () => {
+    const got = [11, 0.5, -2, -6, 0].map(v => { const q = quality(v); return q.label + '|' + q.color; });
+    assert.deepStrictEqual(got, [
+      'Excellent|var(--status-green)', 'Good|var(--accent)', 'Marginal|var(--status-yellow)',
+      'Poor|var(--status-red)', 'Marginal|var(--status-yellow)',
+    ]);
   });
 }

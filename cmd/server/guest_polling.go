@@ -209,7 +209,7 @@ func (s *Server) handleGuestPollingOwners(w http.ResponseWriter, r *http.Request
 	pol := s.pollingPolicy(now)
 	owners, versionOK, err := s.db.GetPollingOwners(obs, pv, pol, now)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, err)
 		return
 	}
 	names := map[string]string{}

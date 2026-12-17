@@ -33,15 +33,16 @@
     }
   }
 
-  // addLayer fetches coverage for the current map bbox/zoom and draws hex
-  // polygons. Returns a handle with off() so the caller can remove it.
-  function addLayer(map, pubkey) {
+  // addLayer fetches coverage for the current map bbox/zoom over the page's
+  // window (days) and draws hex polygons. Returns a handle with off() so the
+  // caller can remove it.
+  function addLayer(map, pubkey, days) {
     var group = L.layerGroup().addTo(map);
     function refresh() {
       var b = map.getBounds();
       var bbox = [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()].join(',');
-      var url = '/api/nodes/' + encodeURIComponent(pubkey) + '/rx-coverage?bbox=' + bbox + '&z=' + map.getZoom();
-      fetch(url).then(function (r) { return r.json(); }).then(function (fc) {
+      var url = '/api/nodes/' + encodeURIComponent(pubkey) + '/rx-coverage?bbox=' + bbox + '&z=' + map.getZoom() + '&days=' + days;
+      CSApi.fetch(url).then(function (r) { return r.json(); }).then(function (fc) {
         group.clearLayers();
         (fc.features || []).forEach(function (f) {
           var ring = (f.geometry.coordinates[0] || []).map(function (c) { return [c[1], c[0]]; }); // [lon,lat]→[lat,lon]
@@ -49,7 +50,7 @@
           L.polygon(ring, { color: col, weight: 1, fillColor: col, fillOpacity: coverageFillOpacity(f.properties) })
             .addTo(group)
             .bindTooltip('n=' + f.properties.count +
-              (f.properties.best_snr != null ? ' · SNR ' + f.properties.best_snr : ' · no signal'));
+              (f.properties.best_snr != null ? ' · best SNR ' + f.properties.best_snr : ' · no signal'));
         });
       }).catch(function (e) {
         // Leave the layer empty on error; never crash the reach page.

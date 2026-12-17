@@ -47,6 +47,35 @@ async function gotoPackets(page) {
   await page.waitForSelector('table tbody tr[data-hash]', { timeout: 15000 });
 }
 
+async function openPacketCountView(fixturePage, full, stats, recentAdverts = []) {
+  await fixturePage.addInitScript(() => {
+    window.addEventListener('theme-refresh', () => { window.__packetCountThemeReady = true; }, { once: true });
+  });
+  const pubkey = 'b'.repeat(64);
+  const node = { public_key: pubkey, name: 'Packet count fixture', role: 'repeater',
+    last_seen: new Date().toISOString(), advert_count: 900,
+    traffic_share_score: 0.25, bridge_score: 0.2 };
+  await fixturePage.route('**/api/nodes**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    let body;
+    if (path === '/api/nodes') body = { nodes: [node], total: 1 };
+    else if (path === '/api/nodes/' + pubkey) body = { node, recentAdverts };
+    else if (path === '/api/nodes/' + pubkey + '/health') body = { stats };
+    else return route.continue();
+    await route.fulfill({ json: body });
+  });
+  // Initial theme refresh rebuilds node details; finish it before testing focus.
+  await fixturePage.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
+  await fixturePage.waitForFunction(() => window.__packetCountThemeReady);
+  await fixturePage.goto(`${BASE}/#/nodes${full ? '/' + pubkey : ''}`, { waitUntil: 'domcontentloaded' });
+  if (!full) await fixturePage.locator(`tr[data-key="${pubkey}"]`).click();
+  const label = fixturePage.locator(full ? '#nodeFullBody td:first-child' : '#nodesRight dt')
+    .filter({ hasText: 'Total Packets' });
+  await label.waitFor();
+  const count = await label.evaluate(el => el.nextElementSibling.innerText.trim());
+  return { label, count };
+}
+
 async function run() {
   console.log('Launching Chromium...');
   const browser = await chromium.launch({
@@ -66,6 +95,25 @@ async function run() {
 
   console.log(`\nRunning E2E tests against ${BASE}\n`);
 
+  const zeroCounts = { totalTransmissions: 0, totalPackets: 0, totalObservations: 0 };
+  for (const [scenario, full, stats, expected] of [
+    ['preview keeps zero despite historical adverts', false, zeroCounts, '0'],
+    ['full view keeps zero despite historical adverts', true, zeroCounts, '0'],
+    ['full view compares numeric strings by value', true, { totalTransmissions: '7', totalObservations: 7 }, '7'],
+    ['full view compares observations with the advert fallback', true, { totalObservations: '900' }, '900'],
+    ['full view shows distinct zero observations', true, { totalPackets: 7, totalObservations: 0 }, '7 (seen 0×)'],
+  ]) {
+    await test(`#2688 Total Packets ${scenario}`, async () => {
+      const fixturePage = await browser.newPage({ locale: 'en-US' });
+      try {
+        const { count } = await openPacketCountView(fixturePage, full, stats);
+        assert(count === expected, `Expected ${expected}, got ${count}`);
+      } finally {
+        await fixturePage.close();
+      }
+    });
+  }
+
   for (const [view, width, full, interaction] of [
     ['desktop side pane', 1280, false],
     ['desktop full view', 1280, true],
@@ -76,41 +124,17 @@ async function run() {
     await test(`#2131 packet count help${interaction ? ' ' + interaction : ''} in ${view}`, async () => {
       const height = interaction === 'scroll edges' ? 600 : (width < 640 ? 667 : 900);
       const fixtureContext = await browser.newContext({
-        viewport: { width, height }, hasTouch: width < 640,
+        viewport: { width, height }, hasTouch: width < 640, locale: 'en-US',
       });
       const fixturePage = await fixtureContext.newPage();
-      await fixturePage.addInitScript(() => {
-        window.addEventListener('theme-refresh', () => { window.__packetCountThemeReady = true; }, { once: true });
-      });
-      const pubkey = 'b'.repeat(64);
-      const node = { public_key: pubkey, name: 'Packet count fixture', role: 'repeater',
-        last_seen: new Date().toISOString(), advert_count: 900,
-        traffic_share_score: 0.25, bridge_score: 0.2 };
       const stats = { totalTransmissions: 233, totalPackets: 500, totalObservations: 12278 };
       // Score rows above Total Packets and adverts below it make both scroll
       // edges reachable without depending on relay wording or platform fonts.
       const recentAdverts = Array.from({ length: 12 }, (_, i) => ({ hash: i.toString(16).padStart(64, '0'),
         timestamp: new Date(Date.now() - i * 60000).toISOString(), payload_type: 4, route_type: 1 }));
-      await fixturePage.route('**/api/nodes**', async route => {
-        const path = new URL(route.request().url()).pathname;
-        let body;
-        if (path === '/api/nodes') body = { nodes: [node], total: 1 };
-        else if (path === '/api/nodes/' + pubkey) body = { node, recentAdverts };
-        else if (path === '/api/nodes/' + pubkey + '/health') body = { stats };
-        else return route.continue();
-        await route.fulfill({ json: body });
-      });
       try {
-        // Initial theme refresh rebuilds node details; finish it before testing focus.
-        await fixturePage.goto(`${BASE}/#/home`, { waitUntil: 'domcontentloaded' });
-        await fixturePage.waitForFunction(() => window.__packetCountThemeReady);
-        await fixturePage.goto(`${BASE}/#/nodes${full ? '/' + pubkey : ''}`, { waitUntil: 'domcontentloaded' });
-        if (!full) await fixturePage.locator(`tr[data-key="${pubkey}"]`).click();
-        const label = fixturePage.locator(full ? '#nodeFullBody td:first-child' : '#nodesRight dt')
-          .filter({ hasText: 'Total Packets' });
-        await label.waitFor();
-        const count = await label.evaluate(el => el.nextElementSibling.innerText.trim());
-        assert(count === (full ? '233 (seen 12278×)' : '233'), `Packet counts changed: ${count}`);
+        const { label, count } = await openPacketCountView(fixturePage, full, stats, recentAdverts);
+        assert(count === (full ? '233 (seen 12,278×)' : '233'), `Packet counts changed: ${count}`);
 
         const help = label.getByRole('button', { name: 'Total Packets help', exact: true });
         assert(await help.count() === 1, `Total Packets help is missing in ${view}`);
@@ -245,7 +269,9 @@ async function run() {
       ];
       let adverts = routes.map((route, i) => ({ ...route, hash: String(i + 1).repeat(16),
         timestamp: new Date(Date.now() - i * 60000).toISOString(), payload_type: 4,
-        observer_name: `Fixture observer ${i + 1}`, snr: 7 + i, rssi: -80 - i, observation_count: 2 }));
+        observer_name: `Fixture observer ${i + 1}`, snr: 7 + i, rssi: -80 - i, observation_count: 2,
+        // Row 4 was heard through a relay: its signal is the relay's, not shown.
+        path_json: i === 3 ? '["A1B2"]' : '[]' }));
       await fixturePage.route('**/api/nodes**', async route => {
         const path = new URL(route.request().url()).pathname;
         let body;
@@ -288,7 +314,8 @@ async function run() {
               indices.forEach((j, rowIndex) => {
                 const advert = adverts[j];
                 const row = groups[i].rows[rowIndex];
-                assert(row.text.includes(advert.observer_name) && row.text.includes(`SNR ${advert.snr}dB`) && row.text.includes(`RSSI ${advert.rssi}dBm`), `RF/observer metadata changed for ${row.href}`);
+                const direct = advert.path_json === '[]';
+                assert(row.text.includes(advert.observer_name) && row.text.includes(`SNR ${advert.snr}dB`) === direct && row.text.includes(`RSSI ${advert.rssi}dBm`) === direct, `RF/observer metadata changed for ${row.href}`);
               });
             });
             const heading = fullView ? fixturePage.locator('#node-packets h4') : fixturePage.locator('#advertTimeline').locator('..').locator('h4');
@@ -1075,8 +1102,13 @@ async function run() {
         const zero = chartPage.locator('.dumbbell-row').filter({ hasText: 'Direct adverts (empty path)' });
         assert((await zero.textContent()).includes('air 0.0%'), 'zero-relay advert row must remain visible');
         assert((await zero.getAttribute('title')).includes('Count: 1 (20.00%)'), 'tooltip retains count');
-        const layout = await chartPage.locator('.dumbbell-chart').evaluate(chart => {
+        // A theme refresh can replace the chart. Find and measure it in the same browser task.
+        const measurement = await chartPage.waitForFunction(expectedRows => {
+          const chart = document.querySelector('#analyticsContent .dumbbell-chart');
+          if (!chart) return false;
+          const rows = [...chart.querySelectorAll('.dumbbell-row')];
           const box = chart.getBoundingClientRect();
+          if (rows.length !== expectedRows || !box.width || !box.height) return false;
           const axisLabels = [...chart.querySelectorAll('.dumbbell-axis span')];
           const expectedAxis = ['0%', '50%', '100%'];
           return {
@@ -1087,14 +1119,15 @@ async function run() {
             }),
             overflow: chart.scrollWidth > chart.clientWidth + 1,
             outside: box.left < -1 || box.right > window.innerWidth + 1,
-            rowsFit: [...chart.querySelectorAll('.dumbbell-row')].every(row => {
+            rowsFit: rows.every(row => {
               const label = row.querySelector('.dumbbell-label').getBoundingClientRect();
               const track = row.querySelector('.dumbbell-track').getBoundingClientRect();
               const values = row.querySelector('.dumbbell-values').getBoundingClientRect();
               return label.right <= track.left && track.width >= 20 && track.right <= values.left && values.right <= box.right + 1;
             }),
           };
-        });
+        }, labels.length, { timeout: 5000 });
+        const layout = await measurement.jsonValue();
         assert(!layout.overflow && !layout.outside && layout.rowsFit && layout.axisFits, `relay chart layout at ${width}px: ${JSON.stringify(layout)}`);
       }
     } finally { await chartPage.close(); }
@@ -1142,14 +1175,14 @@ async function run() {
     await page.waitForTimeout(500);
     page.off('request', onReq);
 
-    // Window must be scoped to rf/topology/channels only — not to
-    // hash-sizes / hash-collisions, whose semantics are time-independent.
+    // Window reaches rf/topology/channels and hash-sizes (its packet counts,
+    // #2731), not hash-collisions, which is about node identity.
     const winFor = pat => seen.filter(u => pat.test(u)).some(u => /[?&]window=24h(&|$)/.test(u));
     const noWinFor = pat => seen.filter(u => pat.test(u)).every(u => !/[?&]window=/.test(u));
     assert(winFor(/\/api\/analytics\/rf/), `expected window=24h on rf, saw: ${seen.join(', ')}`);
     assert(winFor(/\/api\/analytics\/topology/), `expected window=24h on topology, saw: ${seen.join(', ')}`);
     assert(winFor(/\/api\/analytics\/channels/), `expected window=24h on channels, saw: ${seen.join(', ')}`);
-    assert(noWinFor(/\/api\/analytics\/hash-sizes/), `hash-sizes must NOT carry window param, saw: ${seen.join(', ')}`);
+    assert(winFor(/\/api\/analytics\/hash-sizes/), `expected window=24h on hash-sizes, saw: ${seen.join(', ')}`);
     assert(noWinFor(/\/api\/analytics\/hash-collisions/), `hash-collisions must NOT carry window param, saw: ${seen.join(', ')}`);
   });
 
@@ -1198,6 +1231,48 @@ async function run() {
     const hasContent = await page.$('#analyticsContent #hashMatrix, #analyticsContent #inconsistentHashSection');
     const text = await page.$eval('#analyticsContent', el => el.textContent.trim());
     assert(hasContent || text.length > 20, 'Hash Issues tab should render content');
+  });
+
+  await test('Route Patterns opens one detail per row click after repeated renders (#2465)', async () => {
+    const tab = page.locator('#analyticsTabs [data-tab="subpaths"]');
+    const rows = page.locator('#subpathList tr[data-hops]:visible');
+    for (let i = 0; i < 2; i++) {
+      await tab.click();
+      await rows.first().waitFor();
+    }
+    await page.click('#analyticsTabs [data-tab="hashsizes"]');
+    await page.locator('#subpathList').waitFor({ state: 'detached' });
+    await tab.click();
+    await rows.first().waitFor();
+
+    // Count calls before api() combines in-flight requests for the same route.
+    const probe = await page.evaluateHandle(() => {
+      const get = window.api;
+      let calls = 0;
+      window.api = (path, options) => {
+        if (path.startsWith('/analytics/subpath-detail?')) calls++;
+        return get(path, options);
+      };
+      return { count: () => calls, restore: () => { window.api = get; } };
+    });
+    try {
+      for (const index of [0, 1]) {
+        const row = rows.nth(index);
+        const hops = await row.getAttribute('data-hops');
+        await row.locator('.hop-prefix').click();
+        await page.waitForFunction(
+          expected => document.querySelector('#subpathDetail .subpath-meta .hop-prefix')?.textContent === expected,
+          hops.split(',').join(' → '));
+        const selected = page.locator('#subpathList tr.subpath-selected');
+        assert(await selected.count() === 1 && await row.evaluate(tr => tr.classList.contains('subpath-selected')),
+          'only the clicked route is selected');
+        const calls = await probe.evaluate(p => p.count());
+        assert(calls === index + 1, `expected one detail load per click, got ${calls} loads after click ${index + 1}`);
+      }
+    } finally {
+      await probe.evaluate(p => p.restore());
+      await probe.dispose();
+    }
   });
 
   await test('Analytics Route Patterns tab renders content', async () => {
@@ -2448,35 +2523,100 @@ async function run() {
     assert(true, 'Toggle did not crash');
   });
 
-  await test('Node detail: affinity debug section expandable', async () => {
-    await page.goto(BASE + '/#/nodes');
-    await page.waitForSelector('#nodesBody tr[data-key]', { timeout: 10000 });
-    // Enable debug mode
-    await page.evaluate(() => localStorage.setItem('meshcore-affinity-debug', 'true'));
-    // Click first node to go to detail
-    const nodeLink = await page.$('a[href*="/nodes/"]');
-    if (nodeLink) {
-      await nodeLink.click();
-      await page.waitForTimeout(1000);
-      const debugPanel = await page.$('#node-affinity-debug');
-      if (debugPanel) {
-        const display = await debugPanel.evaluate(el => el.style.display);
-        // Panel should be visible when debug is enabled
-        const header = await debugPanel.$('h4');
-        if (header) {
-          // Click to expand
-          await header.click();
-          await page.waitForTimeout(300);
-          const body = await debugPanel.$('.affinity-debug-body');
-          if (body) {
-            const bodyDisplay = await body.evaluate(el => el.style.display);
-            assert(bodyDisplay !== 'none', 'Debug body should be expanded after click');
-          }
-        }
+  await test('Node detail: affinity debug loads on demand and stays with its node (#2682)', async () => {
+    const view = await browser.newPage();
+    try {
+      const { nodes } = await (await view.request.get(BASE + '/api/nodes?limit=2')).json();
+      const [a, b] = nodes.map(n => n.public_key);
+      assert(a && b && a !== b, 'fixture needs two different nodes');
+      // The startup theme refresh replaces the detail panel, including its focused button.
+      await view.addInitScript(() => {
+        window.addEventListener('theme-refresh', () => { window.__affinityThemeReady = true; }, { once: true });
+      });
+      await view.goto(BASE + '/#/home', { waitUntil: 'domcontentloaded' });
+      await view.waitForFunction(() => window.__affinityThemeReady);
+      await view.evaluate(() => {
+        localStorage.setItem('meshcore-affinity-debug', 'true');
+        const originalFetch = CSApi.fetch;
+        CSApi.fetch = (path, opts) => {
+          if (!path.startsWith('/api/debug/affinity?')) return originalFetch(path, opts);
+          const key = new URL(path, location.href).searchParams.get('node');
+          return new Promise(resolve => window.affinityRequests.push({ key, resolve }));
+        };
+      });
+      const toggle = view.getByRole('button', { name: 'Affinity Debug' });
+      const content = view.locator('#affinityDebugContent');
+      const requested = () => view.evaluate(() => window.affinityRequests.map(r => r.key));
+      const retryEdges = ['11', '22'].map(prefix => ({
+        nodeA: b, nodeB: prefix.repeat(32), prefix, weight: 1, observationCount: 1,
+        score: 0.75, lastSeen: '2026-01-01T00:00:00Z', observers: ['observer'], ambiguous: false,
+      }));
+      const reply = (index, status, edges = []) => view.evaluate(([i, code, edges]) => {
+        const stats = {
+          totalEdges: edges.length, totalNodes: edges.length ? edges.length + 1 : 0,
+          resolvedCount: edges.length, ambiguousCount: 0, unresolvedCount: 0,
+          avgConfidence: edges.length ? edges[0].score : 0, coldStartCoverage: 0,
+        };
+        window.affinityRequests[i].resolve({ ok: code === 200, status: code,
+          json: () => ({ edges, resolutions: [], stats }) });
+      }, [index, status, edges]);
+      const panel = view.locator('#node-affinity-debug');
+      async function visitNode(key, state = 'visible') {
+        const old = await view.$('#affinityDebugContent');
+        await view.evaluate(pk => { location.hash = '#/nodes/' + pk; }, key);
+        if (old) await view.waitForFunction(el => !el.isConnected, old);
+        await panel.waitFor({ state });
       }
+      for (const staleStatus of [200, 503]) {
+        await view.evaluate(() => { window.affinityRequests = []; });
+        await visitNode(a);
+        assert((await requested()).length === 0, 'Collapsed affinity panel must make no request');
+        await toggle.press('Enter');
+        await content.waitFor();
+        await toggle.click();
+        await content.waitFor({ state: 'hidden' });
+        await toggle.click();
+        assert((await requested()).join() === a, 'Reopening must reuse the pending request');
+
+        await visitNode(b);
+        await toggle.click();
+        assert((await requested()).join() === [a, b].join(), 'New node needs its own request');
+        await reply(1, 503);
+        await content.getByText(/Failed to load debug data/).waitFor();
+        await toggle.click();
+        await toggle.press('Space');
+        await reply(2, 200, retryEdges);
+        await content.getByText(/Total edges: 2/).waitFor();
+        await reply(0, staleStatus);
+        assert(await toggle.getAttribute('aria-expanded') === 'true', 'Old response collapsed the panel');
+        await toggle.click();
+        await content.waitFor({ state: 'hidden' });
+        await toggle.click();
+        assert(await content.isVisible() && await toggle.getAttribute('aria-expanded') === 'true', 'Panel must reopen');
+        assert((await content.innerText()).includes('Total edges: 2'), 'Old response overwrote new node');
+        assert((await requested()).join() === [a, b, b].join(), 'Only retry a failed request');
+      }
+
+      await view.evaluate(() => {
+        window.affinityRequests = [];
+        window.CLIENT_CONFIG = { ...window.CLIENT_CONFIG, debugAffinity: false };
+        localStorage.removeItem('meshcore-affinity-debug');
+      });
+      await visitNode(a, 'attached');
+      assert(await panel.isHidden(), 'Disabled affinity debug must stay hidden');
+      assert((await requested()).length === 0, 'Disabled affinity debug must make no request');
+
+      await view.evaluate(() => {
+        localStorage.setItem('meshcore-affinity-debug', 'true');
+        CSApi.anonymous = true;
+      });
+      await visitNode(b);
+      await toggle.click();
+      await content.locator('.cs-classic-only', { hasText: 'Affinity debug is available on the classic site.' }).waitFor();
+      assert((await requested()).length === 0, 'Anonymous affinity debug must make no request');
+    } finally {
+      await view.close();
     }
-    await page.evaluate(() => localStorage.removeItem('meshcore-affinity-debug'));
-    assert(true, 'Debug panel expansion works');
   });
 
   // ─── End affinity debug tests ─────────────────────────────────────────────
@@ -2685,6 +2825,25 @@ async function run() {
       e.skip = true;
       throw e;
     }
+  });
+
+  // Test: the short URL also opens a node subpage (#2714)
+  await test('Short URL: 8-char prefix opens the Reach page with the full key', async () => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(BASE + '#/nodes', { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#nodesBody tr[data-key]', { timeout: 10000 });
+    const pubkey = await page.$eval('#nodesBody tr[data-key]', el => el.dataset.key);
+    const prefix = pubkey.slice(0, 8);
+    const probe = await page.request.get(BASE.replace(/\/?$/, '/') + 'api/nodes/' + prefix);
+    if (probe.status() === 409) {
+      const e = new Error('Prefix collision in fixture; the 409 path is covered by the unit test');
+      e.skip = true;
+      throw e;
+    }
+    await page.goto(BASE + '#/nodes/' + prefix + '/reach', { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#nqShortUrlBtn', { timeout: 15000 });
+    const hash = await page.evaluate(() => location.hash);
+    assert(hash === '#/nodes/' + pubkey + '/reach', `expected the full key in the address, got: ${hash}`);
   });
 
   // Test: packets timeWindow deep link

@@ -25,7 +25,7 @@ func newChannelTestStore(packets []*StoreTx) *PacketStore {
 		hashCache:      make(map[string]*cachedResult),
 		collisionCache: make(map[string]*cachedResult),
 		chanCache:      make(map[string]*cachedResult),
-		distCache:      make(map[string]*cachedResult),
+		distCache:      make(map[string]*cachedDistance),
 		subpathCache:   make(map[string]*cachedResult),
 		advertPubkeys:  make(map[string]int),
 		clockSkew:      NewClockSkewEngine(),
@@ -63,34 +63,105 @@ func makeGrpTxWithStatus(channelHash int, channel, text, sender, decryptionStatu
 	}
 }
 
-// TestComputeAnalyticsChannels_MergesEncryptedAndDecrypted verifies that packets
-// with the same hash byte but different decryption status merge into ONE bucket.
-func TestComputeAnalyticsChannels_MergesEncryptedAndDecrypted(t *testing.T) {
+// TestComputeAnalyticsChannels_UndecryptedNotCountedAsNamedChannel verifies
+// that packets the ingestor could not decrypt do not count toward a decrypted
+// channel that shares their hash byte. The byte has 256 values, so private
+// channels collide with hashtag channels: on a live instance 5203 undecrypted
+// 0x76 packets were shown as #coredrive messages next to its 1365 real ones.
+func TestComputeAnalyticsChannels_UndecryptedNotCountedAsNamedChannel(t *testing.T) {
 	// Hash 129 is the real hash for #wardriving: SHA256(SHA256("#wardriving")[:16])[0] = 129
-	// Some packets are decrypted (have channel name), some are not (encrypted)
 	packets := []*StoreTx{
 		makeGrpTx(129, "#wardriving", "hello", "alice"),
 		makeGrpTx(129, "#wardriving", "world", "bob"),
-		makeGrpTx(129, "", "", ""), // encrypted — no channel name
-		makeGrpTx(129, "", "", ""), // encrypted
+		makeGrpTx(129, "", "", ""), // undecrypted: some other channel with byte 129
+		makeGrpTx(129, "", "", ""),
+		makeGrpTx(129, "", "", ""),
 	}
 
 	store := newChannelTestStore(packets)
-	result := store.computeAnalyticsChannels("", "", TimeWindow{})
+	result := store.computeAnalyticsChannels(nil, "", TimeWindow{})
 
 	channels := result["channels"].([]map[string]interface{})
-	if len(channels) != 1 {
-		t.Fatalf("expected 1 channel bucket, got %d: %+v", len(channels), channels)
+	if len(channels) != 2 {
+		t.Fatalf("expected 2 channel buckets, got %d: %+v", len(channels), channels)
 	}
-	ch := channels[0]
-	if ch["name"] != "#wardriving" {
-		t.Errorf("expected name '#wardriving', got %q", ch["name"])
+	var named, enc map[string]interface{}
+	for _, ch := range channels {
+		if ch["name"] == "#wardriving" {
+			named = ch
+		} else if ch["name"] == "ch129" {
+			enc = ch
+		}
 	}
-	if ch["messages"] != 4 {
-		t.Errorf("expected 4 messages, got %v", ch["messages"])
+	if named == nil || enc == nil {
+		t.Fatalf("expected a #wardriving and a ch129 bucket, got %+v", channels)
 	}
-	if ch["encrypted"] != false {
-		t.Errorf("expected encrypted=false (some packets decrypted), got %v", ch["encrypted"])
+	if named["messages"] != 2 || named["encrypted"] != false || named["senders"] != 2 {
+		t.Errorf("#wardriving bucket: want 2 messages, encrypted=false, 2 senders; got %+v", named)
+	}
+	if enc["messages"] != 3 || enc["encrypted"] != true || enc["hash"] != "129" {
+		t.Errorf("ch129 bucket: want 3 messages, encrypted=true, hash 129; got %+v", enc)
+	}
+}
+
+// TestComputeAnalyticsChannels_EmptyDecryptedKeepsUndecryptedBucket: a packet
+// the ingestor decrypted can carry no text and no sender, when the message was
+// empty or the 2-byte MAC matched by chance (decryptChannelMessage cuts at the
+// first NUL). It belongs to its own channel's bucket and is not encrypted; it
+// must not join, or rename, the bucket of the undecrypted packets on its byte.
+func TestComputeAnalyticsChannels_EmptyDecryptedKeepsUndecryptedBucket(t *testing.T) {
+	packets := []*StoreTx{
+		makeGrpTx(118, "", "", ""),
+		makeGrpTx(118, "", "", ""),
+		makeGrpTx(118, "", "", ""),
+		makeGrpTxWithStatus(118, "#coredrive", "", "", "decrypted"),
+	}
+
+	store := newChannelTestStore(packets)
+	result := store.computeAnalyticsChannels(nil, "", TimeWindow{})
+
+	channels := result["channels"].([]map[string]interface{})
+	var enc, named map[string]interface{}
+	for _, ch := range channels {
+		switch ch["name"] {
+		case "ch118":
+			enc = ch
+		case "#coredrive":
+			named = ch
+		}
+	}
+	if enc == nil {
+		t.Fatalf("expected a ch118 bucket that keeps its placeholder name, got %+v", channels)
+	}
+	if enc["messages"] != 3 || enc["encrypted"] != true {
+		t.Errorf("ch118 bucket: want 3 messages, encrypted=true; got %+v", enc)
+	}
+	if named == nil || named["messages"] != 1 || named["encrypted"] != false {
+		t.Errorf("#coredrive bucket: want 1 message, encrypted=false; got %+v", named)
+	}
+}
+
+// TestComputeAnalyticsChannels_DecryptedChannelsSharingHashStaySeparate: two
+// channels the ingestor decrypted with different keys can share a hash byte.
+func TestComputeAnalyticsChannels_DecryptedChannelsSharingHashStaySeparate(t *testing.T) {
+	packets := []*StoreTx{
+		makeGrpTxWithStatus(17, "Public", "hi", "alice", "decrypted"),
+		makeGrpTxWithStatus(17, "Club", "yo", "bob", "decrypted"),
+		makeGrpTxWithStatus(17, "Club", "yo2", "bob", "decrypted"),
+	}
+
+	store := newChannelTestStore(packets)
+	result := store.computeAnalyticsChannels(nil, "", TimeWindow{})
+
+	channels := result["channels"].([]map[string]interface{})
+	if len(channels) != 2 {
+		t.Fatalf("expected 2 channel buckets, got %d: %+v", len(channels), channels)
+	}
+	for _, ch := range channels {
+		want := map[string]int{"Public": 1, "Club": 2}[ch["name"].(string)]
+		if ch["messages"] != want {
+			t.Errorf("%v: want %d messages, got %v", ch["name"], want, ch["messages"])
+		}
 	}
 }
 
@@ -106,7 +177,7 @@ func TestComputeAnalyticsChannels_RejectsRainbowTableMismatch(t *testing.T) {
 	}
 
 	store := newChannelTestStore(packets)
-	result := store.computeAnalyticsChannels("", "", TimeWindow{})
+	result := store.computeAnalyticsChannels(nil, "", TimeWindow{})
 
 	channels := result["channels"].([]map[string]interface{})
 	if len(channels) != 2 {
@@ -159,22 +230,6 @@ func TestChannelNameMatchesHash(t *testing.T) {
 	}
 }
 
-// TestIsPlaceholderName verifies placeholder detection.
-func TestIsPlaceholderName(t *testing.T) {
-	if !isPlaceholderName("ch129") {
-		t.Error("ch129 should be placeholder")
-	}
-	if !isPlaceholderName("ch0") {
-		t.Error("ch0 should be placeholder")
-	}
-	if isPlaceholderName("#wardriving") {
-		t.Error("#wardriving should NOT be placeholder")
-	}
-	if isPlaceholderName("Public") {
-		t.Error("Public should NOT be placeholder")
-	}
-}
-
 // TestComputeAnalyticsChannels_PublicChannelPreserved is the regression test for
 // #1729: the firmware-default "Public" channel (channel-hash byte 0x11 = 17,
 // key-derived via SHA256(key)[0], NOT the hashtag scheme's 186) was being
@@ -189,7 +244,7 @@ func TestComputeAnalyticsChannels_PublicChannelPreserved(t *testing.T) {
 	}
 
 	store := newChannelTestStore(packets)
-	result := store.computeAnalyticsChannels("", "", TimeWindow{})
+	result := store.computeAnalyticsChannels(nil, "", TimeWindow{})
 
 	channels := result["channels"].([]map[string]interface{})
 	if len(channels) != 1 {
@@ -220,7 +275,7 @@ func TestComputeAnalyticsChannels_UndecryptedNameStillValidated(t *testing.T) {
 	}
 
 	store := newChannelTestStore(packets)
-	result := store.computeAnalyticsChannels("", "", TimeWindow{})
+	result := store.computeAnalyticsChannels(nil, "", TimeWindow{})
 
 	channels := result["channels"].([]map[string]interface{})
 	if len(channels) != 1 {
@@ -232,5 +287,23 @@ func TestComputeAnalyticsChannels_UndecryptedNameStillValidated(t *testing.T) {
 	}
 	if ch["encrypted"] != true {
 		t.Errorf("expected encrypted=true for rejected rainbow-table name, got %v", ch["encrypted"])
+	}
+}
+
+// Last Activity is the newest message of the channel, whatever order the
+// store holds its packets in (after a restart it is not time order).
+func TestComputeAnalyticsChannels_LastActivityIsNewest(t *testing.T) {
+	at := func(ts string) *StoreTx {
+		tx := makeGrpTx(17, "", "", "")
+		tx.FirstSeen = ts
+		return tx
+	}
+	store := newChannelTestStore([]*StoreTx{
+		at("2026-05-01T12:00:00Z"), at("2026-05-03T09:00:00Z"), at("2026-05-02T08:00:00Z"),
+	})
+	result := store.computeAnalyticsChannels(nil, "", TimeWindow{})
+	channels := result["channels"].([]map[string]interface{})
+	if len(channels) != 1 || channels[0]["lastActivity"] != "2026-05-03T09:00:00Z" {
+		t.Fatalf("channels = %v, want one bucket with lastActivity 2026-05-03T09:00:00Z", channels)
 	}
 }

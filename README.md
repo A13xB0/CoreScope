@@ -24,6 +24,7 @@ The Go backend serves its packet and analytics API from an in-memory packet stor
 | GOMEMLIMIT (memory-constrained hosts) | **set to ≥1.5× working set** (e.g. 1536 MiB on a 2 GB Pi for a ~1 GB store). Lower values trigger a GC death-spiral. Configure via the `GOMEMLIMIT` env var or `runtime.maxMemoryMB` in `config.json`; env wins. Applies to both server and ingestor. See [#1010](https://github.com/Kpa-clawbot/CoreScope/issues/1010). |
 
 See [PERFORMANCE.md](PERFORMANCE.md) for full benchmarks.
+For peak server memory during startup on databases with 150,000 to 7.3 million observations, see [Cold-start memory](docs/deployment.md#cold-start-memory).
 
 ## ✨ Features
 
@@ -80,6 +81,7 @@ Off by default, enabled in `config.json`:
 
 - **User Accounts**: registration with email activation, settings sync, an admin area, hashtag channel proposals, mail notifications for watched nodes, and a personal data export. The dashboard stays public. See [docs/user-guide/accounts.md](docs/user-guide/accounts.md)
 - **Mobile RX Coverage**: crowdsourced coverage from phones connected to a companion radio, drawn as hex bins on the RX Coverage page and on each node's Reach page. See [docs/client-rx-coverage.md](docs/client-rx-coverage.md)
+- **Location Privacy**: serve approximate node positions (within a configurable radius) instead of exact ones, and hide the raw bytes of adverts that carry a location. See [docs/location-privacy.md](docs/location-privacy.md)
 
 ## Quick Start
 

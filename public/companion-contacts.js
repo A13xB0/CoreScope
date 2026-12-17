@@ -237,6 +237,7 @@
     var map = L.map('ccMap', { preferCanvas: true, zoomControl: true, attributionControl: false });
     if (typeof window._applyTilesToNodeMap === 'function') window._applyTilesToNodeMap(map);
     else L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+    if (typeof window.MC_addAttribution === 'function') window.MC_addAttribution(map);
     map.setView([0, 0], 2);
     st.map = map;
     st.markers = L.layerGroup().addTo(map);

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gorilla/mux"
 )
@@ -241,6 +244,9 @@ type bbox struct{ MinLat, MinLon, MaxLat, MaxLon float64 }
 // equivalent to the old "heard_keylen=32 AND heard_key=? OR heard_keylen IN (2,3)
 // AND substr(?,1,keylen*2)=heard_key", but sargable — so the (heard_key, …)
 // composite index seeks the few matching rows instead of scanning the bbox (#5).
+//
+// Another node can have the same 2- or 3-byte prefix: queries use
+// certainHeardKeys, which leaves those out.
 func coverageHeardKeyCandidates(pubkey string) []string {
 	pk := strings.ToLower(pubkey)
 	seen := map[string]bool{}
@@ -269,42 +275,80 @@ func sqlPlaceholders(n int) string {
 	return strings.Repeat("?,", n-1) + "?"
 }
 
-// queryCoverageRows returns raw coverage rows where the directly-heard node
-// matches the target pubkey by its 2-3 byte prefix (or full pubkey), within the
-// bbox. Read-only (server RO connection).
-func (s *Server) queryCoverageRows(pubkey string, b bbox) ([]coverageRow, error) {
-	cands := coverageHeardKeyCandidates(pubkey)
-	args := make([]interface{}, 0, len(cands)+4)
-	for _, c := range cands {
+// certainHeardKeys returns the heard_key values that can only be this node
+// (heardKeyHits): its own key, the 8-byte prefix, and the path hashes no other
+// node shares. The key asked for is always in the list, also when it is a
+// short prefix itself.
+func (s *Server) certainHeardKeys(node string) []string {
+	node = strings.ToLower(node)
+	var short []string
+	for _, c := range coverageHeardKeyCandidates(node) {
+		if len(c) <= pathHashMaxHex {
+			short = append(short, c)
+		}
+	}
+	hits := s.heardKeyHits(short)
+	var out []string
+	for _, c := range coverageHeardKeyCandidates(node) {
+		h := hits[c]
+		if c == node || len(c) > pathHashMaxHex ||
+			(h.matches == 1 && strings.HasPrefix(strings.ToLower(h.pubkey), node)) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// queryCoverageRows returns the raw coverage rows of receptions that certainly
+// heard the node (heard_key in keys, see certainHeardKeys) since sinceISO (""
+// for all), within the bbox. Read-only (server RO connection). With location
+// privacy on, the rows carry their privacy cell centres and the bbox applies
+// to those (binCoverageRows).
+func (s *Server) queryCoverageRows(keys []string, sinceISO string, b bbox) ([]coverageRow, error) {
+	grid := fixGridFor(s.cfg.LocationFuzzer())
+	qb := b.widenForFixCells(grid)
+	args := make([]interface{}, 0, len(keys)+5)
+	for _, c := range keys {
 		args = append(args, c)
 	}
-	args = append(args, b.MinLat, b.MaxLat, b.MinLon, b.MaxLon)
+	args = append(args, sinceISO, qb.MinLat, qb.MaxLat, qb.MinLon, qb.MaxLon)
 	rows, err := s.db.conn.Query(`
 		SELECT lat, lon, snr, rssi, heard_key, rx_at
 		FROM client_receptions
-		WHERE heard_key IN (`+sqlPlaceholders(len(cands))+`)
+		WHERE heard_key IN (`+sqlPlaceholders(len(keys))+`) AND rx_at >= ?
 		  AND lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanCoverageRows(rows)
+	out, err := scanCoverageRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	return binCoverageRows(out, grid, b), nil
 }
 
-// mobileRxStats returns the total mobile-client receptions of a node (by its
-// 2-3 byte prefix or full pubkey) and the number of distinct contributing clients.
-func (s *Server) mobileRxStats(pubkey string) (count, clients int) {
+// binCoverageRows is binFixesInBBox for coverage rows; rows unchanged when
+// grid is nil (privacy off), so the SQL bbox alone decides as before.
+func binCoverageRows(rows []coverageRow, grid *fixGrid, b bbox) []coverageRow {
+	return binFixesInBBox(rows, grid, b, func(r *coverageRow) (*float64, *float64) { return &r.Lat, &r.Lon })
+}
+
+// mobileRxStats returns the mobile-client receptions of a node since sinceISO
+// (keys and sinceISO as in queryCoverageRows) and the number of distinct
+// contributing clients.
+func (s *Server) mobileRxStats(keys []string, sinceISO string) (count, clients int) {
 	if s.db == nil || s.db.conn == nil {
 		return 0, 0
 	}
-	cands := coverageHeardKeyCandidates(pubkey)
-	args := make([]interface{}, len(cands))
-	for i, c := range cands {
-		args[i] = c
+	args := make([]interface{}, 0, len(keys)+1)
+	for _, c := range keys {
+		args = append(args, c)
 	}
+	args = append(args, sinceISO)
 	s.db.conn.QueryRow(`
 		SELECT COUNT(*), COUNT(DISTINCT rx_pubkey) FROM client_receptions
-		WHERE heard_key IN (`+sqlPlaceholders(len(cands))+`)`, args...).Scan(&count, &clients)
+		WHERE heard_key IN (`+sqlPlaceholders(len(keys))+`) AND rx_at >= ?`, args...).Scan(&count, &clients)
 	return count, clients
 }
 
@@ -321,6 +365,20 @@ func zoomToHexRes(z int) int {
 	default:
 		return z
 	}
+}
+
+// coverageHexRes is the hex resolution a GPS-fix layer (coverage, gaps, RF
+// noise) is served at for zoom z over the bbox b: zoomToHexRes, and with
+// location privacy on no finer than hexes of the radius at b's poleward
+// latitude (the binned fixes, hence the cells, lie inside b).
+func (s *Server) coverageHexRes(z int, b bbox) int {
+	res := zoomToHexRes(z)
+	if radius := s.cfg.LocationFuzzer().RadiusM(); radius > 0 {
+		if c := maxHexResForRadius(radius, math.Max(math.Abs(b.MinLat), math.Abs(b.MaxLat))); c < res {
+			res = c
+		}
+	}
+	return res
 }
 
 func parseBBox(s string) (bbox, bool) {
@@ -367,16 +425,98 @@ func (s *Server) handleNodeRxCoverage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	z, _ := strconv.Atoi(r.URL.Query().Get("z"))
-	rows, err := s.queryCoverageRows(pubkey, b)
+	keys, since := s.certainHeardKeys(pubkey), ""
+	if d := atoiDefault(r.URL.Query().Get("days"), 0); d > 0 {
+		since = time.Now().UTC().AddDate(0, 0, -clampDays(d)).Format(time.RFC3339)
+	}
+	rows, err := s.queryCoverageRows(keys, since, b)
 	if err != nil {
 		http.Error(w, "query failed", http.StatusInternalServerError)
 		return
 	}
-	fc := aggregateCoverage(rows, zoomToHexRes(z), s.heardKeyResolverFor(rows))
+	fc := aggregateCoverage(rows, s.coverageHexRes(z, b), s.heardKeyResolverFor(rows))
 	// Attach the node-wide reception/contributor totals (#3): the bbox limits the
 	// hex features to the current view, but these summarise all of this node's
-	// mobile coverage so the UI can show "heard by N clients" regardless of pan.
-	fc.MobileReceptions, fc.MobileClients = s.mobileRxStats(pubkey)
+	// mobile coverage in the window so the UI can show "heard by N clients" regardless of pan.
+	fc.MobileReceptions, fc.MobileClients = s.mobileRxStats(keys, since)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(fc)
+}
+
+// MobileReceptionsSummary sums up the mobile client receptions of one node
+// for the node analytics page. MedianSNR is nil when no row carried an SNR,
+// MaxDistanceKm when the node has no position.
+type MobileReceptionsSummary struct {
+	Receptions    int      `json:"receptions"`
+	Receivers     int      `json:"receivers"`
+	MedianSNR     *float64 `json:"medianSnr"`
+	MaxDistanceKm *float64 `json:"maxDistanceKm"`
+}
+
+// mobileReceptionsSummary reads this node's mobile receptions since fromISO.
+// SQL on the read-only connection, so callers run it outside s.mu (#2146).
+// nil when there are none or the query fails. With location privacy on, the
+// distance is measured to each fix's privacy cell centre, never the fix.
+func (s *Server) mobileReceptionsSummary(pubkey, fromISO string, nodeLat, nodeLon *float64) *MobileReceptionsSummary {
+	if s.db == nil || s.db.conn == nil {
+		return nil
+	}
+	cands := s.certainHeardKeys(pubkey)
+	args := make([]interface{}, 0, len(cands)+1)
+	for _, c := range cands {
+		args = append(args, c)
+	}
+	args = append(args, fromISO)
+	rows, err := s.db.conn.Query(`
+		SELECT snr, lat, lon, rx_pubkey FROM client_receptions
+		WHERE heard_key IN (`+sqlPlaceholders(len(cands))+`) AND rx_at >= ?`, args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	grid := fixGridFor(s.cfg.LocationFuzzer())
+	var sum MobileReceptionsSummary
+	var snrs []float64
+	receivers := map[string]struct{}{}
+	maxKm := -1.0
+	for rows.Next() {
+		var snr, lat, lon sql.NullFloat64
+		var rx sql.NullString
+		if rows.Scan(&snr, &lat, &lon, &rx) != nil {
+			return nil
+		}
+		sum.Receptions++
+		receivers[rx.String] = struct{}{}
+		if snr.Valid {
+			snrs = append(snrs, snr.Float64)
+		}
+		if nodeLat != nil && nodeLon != nil && lat.Valid && lon.Valid {
+			fLat, fLon := grid.centre(lat.Float64, lon.Float64)
+			maxKm = math.Max(maxKm, haversineKm(*nodeLat, *nodeLon, fLat, fLon))
+		}
+	}
+	if rows.Err() != nil || sum.Receptions == 0 {
+		return nil
+	}
+	sum.Receivers = len(receivers)
+	if len(snrs) > 0 {
+		sort.Float64s(snrs)
+		m := snrs[(len(snrs)-1)/2]
+		sum.MedianSNR = &m
+	}
+	if maxKm >= 0 {
+		sum.MaxDistanceKm = &maxKm
+	}
+	return &sum
+}
+
+// nodePosition reads lat/lon from a node row; nil when absent or 0,0
+// (a node that never sent a position).
+func nodePosition(node map[string]interface{}) (lat, lon *float64) {
+	la, okLa := node["lat"].(float64)
+	lo, okLo := node["lon"].(float64)
+	if !okLa || !okLo || (la == 0 && lo == 0) {
+		return nil, nil
+	}
+	return &la, &lo
 }

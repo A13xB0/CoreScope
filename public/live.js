@@ -18,6 +18,13 @@
   function statusGreen() { return cssVar('--status-green') || '#22c55e'; }
 
   let map, wsHandler, nodesLayer, pathsLayer, animLayer, heatLayer, geoFilterLayer, clickablePathsLayer;
+  let _liveAutoTiles = null; // MC_attachAutoTiles handle for the basemap
+  // Bumped by init() and destroy(). Every await in init() (and loadNodes())
+  // re-checks it: navigating away mid-await used to resume on a destroyed page
+  // and call map.on() on the nulled map, or build a map in the next page's DOM.
+  let pageGen = 0;
+  // AreaFilter subscription, removed in destroy() so visits don't accumulate listeners.
+  let _areaChangeHandler = null;
   // New animation canvas
   let animCanvas, animCtx;
   let _dprMedia = null;
@@ -40,11 +47,22 @@
   let nodeMarkers = {};
   let nodeData = {};
   let packetCount = 0;
+  const countedHashes = seenOnce(5000);
   let activeAnims = 0;
+  // Totals for tests and perf checks: hop segments animated, and paths
+  // skipped because MAX_CONCURRENT_ANIMS were already running.
+  const animStats = { segmentsStarted: 0, pathsDropped: 0 };
   const MAX_CONCURRENT_ANIMS = 20;
   // Perf caps for the animation overlay (see updateAnimCanvas / renderAnimations).
   const ANIM_MAX_DPR = 1.5;       // cap backing-store pixels on hi-DPI displays
   const ANIM_MIN_FRAME_MS = 15;   // don't redraw faster than ~60fps (high-refresh guard)
+  // Largest step the animation clock takes in one frame (#1524). A stall or
+  // a tab waking up must not fast-forward animations; a steady low frame rate
+  // (a browser without a GPU draws this page at ~10 fps) must still run them
+  // at real speed. 100 ms covers frame rates down to 10 fps.
+  const ANIM_MAX_DT_MS = 100;
+  const SEGMENT_MS = 660;          // one hop segment on the canvas engine
+  const MATRIX_SEGMENT_MS = 1100;  // one hop segment in matrix mode
   let _lastAnimFrame = 0;
   let nodeActivity = {};
   let recentPaths = [];
@@ -71,6 +89,8 @@
   let nodeFilterKeys = (localStorage.getItem('live-node-filter') || '').split(',').map(s => s.trim()).filter(Boolean);
   let nodeFilterTotal = 0;
   let nodeFilterShown = 0;
+  const filterTotalHashes = seenOnce(5000);
+  const filterShownHashes = seenOnce(5000);
   // Region filter (#1045): observer_id → IATA code, populated from /api/observers
   let observerIataMap = {};
   let regionFilterChangeHandler = null;
@@ -139,7 +159,7 @@
   const _initialSpeed = [0.25, 0.5, 1, 2, 4, 8].includes(_savedSpeed) ? _savedSpeed : 1;
   let rainCanvas = null, rainCtx = null, rainDrops = [], rainRAF = null;
   const propagationBuffer = new Map(); // hash -> {timer, packets[]}
-  let _onResize = null;
+  let _resizeCleanup = null;
   let _navCleanup = null;
   let _timelineRefreshInterval = null;
   let _lcdClockInterval = null;
@@ -159,6 +179,10 @@
     timelineScope: 3600000, // 1h default ms
     timelineTimestamps: [], // historical timestamps from DB for sparkline
     timelineFetchedScope: 0, // last fetched scope to avoid redundant fetches
+    replayTick: null,        // plays the next packet of the running replay
+    replayTs: null,          // time of the packet the replay is at
+    replayNext: null,        // { since, offset } of the replay page after the buffer
+    pastPage: false,         // the buffer holds a page of a replay, not live packets
     replayGen: 0,            // generation counter — incremented on each replay/rewind to discard stale async results
   };
   // #1599 — drop live WS packets during a manual replay handoff without
@@ -669,16 +693,14 @@
     }
     const d = isoLike ? new Date(isoLike) : null;
     const iso = d && isFinite(d.getTime()) ? d.toISOString() : null;
-    const f = formatTimestampWithTooltip(iso, getTimestampMode());
-    const warn = f.isFuture
-      ? ' <span class="timestamp-future-icon" title="Timestamp is in the future — node clock may be skewed"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-warning"/></svg></span>'
-      : '';
-    return `<span class="timestamp-text" title="${escapeHtml(f.tooltip)}">${escapeHtml(f.text)}</span>${warn}`;
+    return renderTimestampHtml(iso);
   }
 
   function initResizeHandler() {
+    if (_resizeCleanup) _resizeCleanup();
     let resizeTimer = null;
-    _onResize = function() {
+    const orientationTimers = [];
+    function onResize() {
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
         // Set live-page height from JS — most reliable across all mobile browsers
@@ -716,17 +738,25 @@
           map.invalidateSize({ animate: false, pan: false });
         }
       }, 50);
-    };
-    // Run immediately to set correct initial height
-    _onResize();
-    window.addEventListener('resize', _onResize);
-    window.addEventListener('orientationchange', () => {
-      // Orientation change is async — viewport dimensions settle late
-      [50, 200, 500, 1000, 2000].forEach(ms => setTimeout(_onResize, ms));
-    });
-    if (window.visualViewport) {
-      window.visualViewport.addEventListener('resize', _onResize);
     }
+    function onOrientationChange() {
+      // Viewport dimensions settle late. Only the latest rotation needs retries.
+      [50, 200, 500, 1000, 2000].forEach((ms, index) => {
+        clearTimeout(orientationTimers[index]);
+        orientationTimers[index] = setTimeout(onResize, ms);
+      });
+    }
+    onResize();
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onOrientationChange);
+    if (window.visualViewport) window.visualViewport.addEventListener('resize', onResize);
+    _resizeCleanup = function() {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onOrientationChange);
+      if (window.visualViewport) window.visualViewport.removeEventListener('resize', onResize);
+      clearTimeout(resizeTimer);
+      orientationTimers.forEach(clearTimeout);
+    };
   }
 
   // === VCR Controls ===
@@ -776,6 +806,72 @@
     };
   }
 
+  // #2582 — where each column of corner panels may begin so it never
+  // covers the fixed chrome above it. The left column sits under the MESH LIVE header;
+  // the right column under Leaflet's top-right controls (zoom, layers,
+  // fullscreen, settings), and under the header too when the header is
+  // wide enough to reach the right column. Rects are viewport rects from
+  // getBoundingClientRect(); the result is px from the top of .live-page,
+  // or null when there is nothing to clear in that column. A missing or
+  // zero-height (hidden) element clears nothing. Pure, see
+  // test-live-overlay-clearance.js.
+  function computeOverlayClearance(page, header, controls, rightColWidth, gap) {
+    function bottomOf(r) { return (r && r.height > 0) ? r.bottom - page.top : null; }
+    var headerBottom = bottomOf(header);
+    var controlsBottom = bottomOf(controls);
+    var right = controlsBottom;
+    if (headerBottom != null && header.right > page.right - rightColWidth) {
+      right = right == null ? headerBottom : Math.max(right, headerBottom);
+    }
+    return {
+      left: headerBottom == null ? null : Math.ceil(headerBottom + gap),
+      right: right == null ? null : Math.ceil(right + gap)
+    };
+  }
+  if (typeof window !== 'undefined') { window.computeOverlayClearance = computeOverlayClearance; }
+
+  // Publish computeOverlayClearance() as --live-clear-left / --live-clear-right
+  // on .live-page. live.css caps the legend's height and offsets its top from
+  // these, so on a short window it scrolls instead of growing up under the
+  // top nav and over the map controls. Re-measured when the header (collapse,
+  // wrap), the Leaflet control stack or the legend change size, and on window
+  // resize. Torn down in destroy() like the VCR tracker above.
+  var _overlayClearanceCleanup = null;
+  function initOverlayClearanceTracker() {
+    if (_overlayClearanceCleanup) { try { _overlayClearanceCleanup(); } catch (_) {} _overlayClearanceCleanup = null; }
+    var page = document.querySelector('.live-page');
+    if (!page) return;
+    var header = document.getElementById('liveHeader');
+    var controls = page.querySelector('.leaflet-top.leaflet-right');
+    var legend = document.getElementById('liveLegend');
+    function rectOf(el) { return el ? el.getBoundingClientRect() : null; }
+    function setVar(name, px) {
+      if (px == null) page.style.removeProperty(name);
+      else page.style.setProperty(name, px + 'px');
+    }
+    function publish() {
+      // offsetWidth ignores the slide-out transform of a hidden legend; 12px
+      // is the legend's right inset (.live-overlay[data-position="br"]).
+      var colWidth = ((legend && legend.offsetWidth) || 260) + 12;
+      var c = computeOverlayClearance(page.getBoundingClientRect(), rectOf(header), rectOf(controls), colWidth, 10);
+      setVar('--live-clear-left', c.left);
+      setVar('--live-clear-right', c.right);
+    }
+    publish();
+    var ro = null;
+    if (typeof ResizeObserver === 'function') {
+      try {
+        ro = new ResizeObserver(publish);
+        [header, controls, legend].forEach(function (el) { if (el) ro.observe(el); });
+      } catch (_) { ro = null; }
+    }
+    window.addEventListener('resize', publish);
+    _overlayClearanceCleanup = function () {
+      if (ro) { try { ro.disconnect(); } catch (_) {} ro = null; }
+      window.removeEventListener('resize', publish);
+    };
+  }
+
   function vcrSetMode(mode) {
     VCR.mode = mode;
     if (mode !== 'LIVE' && !VCR.frozenNow) VCR.frozenNow = Date.now();
@@ -790,21 +886,31 @@
     vcrSetMode('PAUSED');
   }
 
+  function vcrTogglePause() {
+    if (VCR.mode === 'PAUSED') vcrUnpause();
+    else if (VCR.mode === 'REPLAY') {
+      stopReplay();
+      VCR.scrubTs = VCR.replayTs; // play goes on from here
+      vcrSetMode('PAUSED');
+    } else vcrPause();
+  }
+
   function vcrResumeLive() {
     stopReplay();
-    VCR.replayGen++; // invalidate any in-flight async chunk processing
     VCR.playhead = -1;
     VCR.speed = 1;
     VCR.missedCount = 0;
     VCR.scrubEnd = null;
     VCR.dragPct = null;
     VCR.scrubTs = null;
+    drawnPaths.clear();
+    if (VCR.pastPage) VCR.buffer = [];
+    VCR.pastPage = false;
+    VCR.replayTs = null;
     vcrSetMode('LIVE');
     // Reload all nodes (no time filter)
     clearNodeMarkers();
     loadNodes();
-    const prompt = document.getElementById('vcrPrompt');
-    if (prompt) prompt.classList.add('hidden');
   }
 
   function vcrUnpause() {
@@ -819,8 +925,6 @@
   function vcrReplayFromTs(targetTs) {
     const fetchFrom = new Date(targetTs).toISOString();
     stopReplay();
-    VCR.replayGen++;
-    var gen = VCR.replayGen;
     vcrSetMode('REPLAY');
 
     // Refresh map nodes to match the replay time. Don't tear every dot down
@@ -832,91 +936,63 @@
     if (pathsLayer) pathsLayer.clearLayers();
     loadNodes(targetTs);
 
-    // Fetch packets from scrub point forward (ASC order, no limit clipping from the wrong end)
-    fetch(`/api/packets?limit=10000&grouped=false&expand=observations&since=${encodeURIComponent(fetchFrom)}&order=asc`)
-      .then(r => r.json())
+    VCR.replayTs = targetTs;
+    VCR.replayNext = { since: fetchFrom, offset: 0 };
+    fetchReplayPage().then(function(count) {
+      if (count == null) return; // stale async result — user changed mode
+      VCR.scrubEnd = null;
+      if (count === 0) {
+        vcrSetMode('PAUSED');
+        return;
+      }
+      VCR.scrubTs = null;
+      VCR.dragPct = null;
+      startReplay();
+    }).catch(() => { vcrResumeLive(); });
+  }
+
+  // Loads the next page of the replay into the buffer, oldest packet first.
+  // Resolves to the number of packets, or null when the user moved on meanwhile.
+  const REPLAY_PAGE = 2000; // packets, about 16 MB with their observations
+  function fetchReplayPage() {
+    const gen = VCR.replayGen;
+    const next = VCR.replayNext;
+    return CSApi.fetch(`/api/packets?limit=${REPLAY_PAGE}&offset=${next.offset}&grouped=false&expand=observations&since=${encodeURIComponent(next.since)}&order=asc`)
+      .then(r => {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
       .then(data => {
         const pkts = data.packets || [];
-        return expandToBufferEntriesAsync(pkts);
+        return expandToBufferEntriesAsync(pkts).then(function(entries) {
+          if (gen !== VCR.replayGen) return null;
+          next.offset += pkts.length;
+          if (pkts.length) {
+            VCR.buffer = entries;
+            VCR.pastPage = true;
+            VCR.playhead = 0;
+          }
+          return pkts.length;
+        });
       })
-      .then(function(replayEntries) {
-        if (gen !== VCR.replayGen) return; // stale async result — user changed mode
-        if (replayEntries.length === 0) {
-          vcrSetMode('PAUSED');
-          return;
-        }
-        VCR.buffer = replayEntries;
-        VCR.playhead = 0;
-        VCR.scrubEnd = null;
-        VCR.scrubTs = null;
-        VCR.dragPct = null;
-        startReplay();
-      })
-      .catch(() => { vcrResumeLive(); });
-  }
-
-  function showVCRPrompt(count) {
-    const prompt = document.getElementById('vcrPrompt');
-    if (!prompt) return;
-    prompt.setAttribute('role', 'alertdialog');
-    prompt.setAttribute('aria-label', 'Missed packets prompt');
-    prompt.innerHTML = `
-      <span>You missed <strong>${count}</strong> packets.</span>
-      <button id="vcrPromptReplay" class="vcr-prompt-btn">▶ Replay</button>
-      <button id="vcrPromptSkip" class="vcr-prompt-btn">⏭ Skip to live</button>
-    `;
-    prompt.classList.remove('hidden');
-    document.getElementById('vcrPromptReplay').addEventListener('click', () => {
-      prompt.classList.add('hidden');
-      vcrReplayMissed();
-    });
-    document.getElementById('vcrPromptSkip').addEventListener('click', () => {
-      prompt.classList.add('hidden');
-      vcrResumeLive();
-    });
-    // Focus first button for keyboard users (#59)
-    document.getElementById('vcrPromptReplay').focus();
-  }
-
-  function vcrReplayMissed() {
-    const startIdx = VCR.buffer.length - VCR.missedCount;
-    VCR.playhead = Math.max(0, startIdx);
-    VCR.missedCount = 0;
-    VCR.speed = 2; // slightly fast
-    vcrSetMode('REPLAY');
-    startReplay();
+      .catch(e => {
+        if (gen !== VCR.replayGen) return null;
+        throw e;
+      });
   }
 
   function vcrRewind(ms) {
-    stopReplay();
-    VCR.replayGen++;
-    var gen = VCR.replayGen;
-    // Fetch packets from DB for the time window
-    const now = Date.now();
-    const from = new Date(now - ms).toISOString();
-    fetch(`/api/packets?limit=${window.LIVE_MAP_MAX_NODES}&grouped=false&expand=observations&since=${encodeURIComponent(from)}`)
-      .then(r => r.json())
-      .then(data => {
-        const pkts = (data.packets || []).reverse(); // oldest first
-        // Prepend to buffer (avoid duplicates by ID)
-        const existingIds = new Set(VCR.buffer.map(b => b.pkt.id).filter(Boolean));
-        const filtered = pkts.filter(p => !existingIds.has(p.id));
-        return expandToBufferEntriesAsync(filtered);
-      })
-      .then(function(newEntries) {
-        if (gen !== VCR.replayGen) return; // stale async result
-        VCR.buffer = [].concat(newEntries, VCR.buffer);
-        VCR.playhead = 0;
-        VCR.speed = 1;
-        vcrSetMode('REPLAY');
-        startReplay();
-        updateTimeline();
-      })
-      .catch(() => {});
+    VCR.speed = 1;
+    vcrReplayFromTs(Date.now() - ms);
   }
 
+  const REPLAY_LIVE_MS = 60000; // a replay this close to now goes live
+
+  // Plays the page in the buffer, then page after page up to now.
   function startReplay() {
     stopReplay();
+    // Replay redraws packets the live map may have drawn moments ago.
+    drawnPaths.clear();
 
     // Pre-aggregate VCR buffer by hash so each tick renders a full tree
     const hashGroups = new Map();
@@ -924,7 +1000,8 @@
       const hash = entry.pkt.hash || ('nohash-' + hashGroups.size);
       if (hashGroups.has(hash)) {
         hashGroups.get(hash).packets.push(entry.pkt);
-        if (entry.ts > hashGroups.get(hash).ts) hashGroups.get(hash).ts = entry.ts;
+        // A packet plays at the time it was first heard.
+        if (entry.ts < hashGroups.get(hash).ts) hashGroups.get(hash).ts = entry.ts;
       } else {
         hashGroups.set(hash, { packets: [entry.pkt], ts: entry.ts });
       }
@@ -936,14 +1013,19 @@
     function tick() {
       if (VCR.mode !== 'REPLAY') return;
       if (groupIdx >= replayGroups.length) {
-        fetchNextReplayPage().then(hasMore => {
-          if (hasMore) vcrResumeLive();
+        VCR.replayTimer = null;
+        // Caught up, or nothing left: go live. Otherwise play the next page.
+        if (Date.now() - VCR.replayTs < REPLAY_LIVE_MS) { vcrResumeLive(); return; }
+        fetchReplayPage().then(function(count) {
+          if (count == null || VCR.mode !== 'REPLAY') return;
+          if (count) startReplay();
           else vcrResumeLive();
-        });
+        }).catch(() => { vcrResumeLive(); });
         return;
       }
       const group = replayGroups[groupIdx];
       renderPacketTree(group.packets);
+      VCR.replayTs = group.ts;
       updateVCRClock(group.ts);
       updateVCRLcd();
       VCR.playhead = Math.min(VCR.buffer.length, VCR.playhead + group.packets.length);
@@ -959,31 +1041,13 @@
       }
       VCR.replayTimer = setTimeout(tick, delay);
     }
+    VCR.replayTick = tick;
     tick();
-  }
-
-  function fetchNextReplayPage() {
-    // Get timestamp of last packet in buffer to fetch the next page
-    const last = VCR.buffer[VCR.buffer.length - 1];
-    if (!last) return Promise.resolve(false);
-    var gen = VCR.replayGen;
-    const since = new Date(last.ts + 1).toISOString(); // +1ms to avoid dupe
-    return fetch(`/api/packets?limit=10000&grouped=false&expand=observations&since=${encodeURIComponent(since)}&order=asc`)
-      .then(r => r.json())
-      .then(data => {
-        const pkts = data.packets || [];
-        if (pkts.length === 0) return false;
-        return expandToBufferEntriesAsync(pkts).then(function(newEntries) {
-          if (gen !== VCR.replayGen) return false; // stale
-          VCR.buffer = VCR.buffer.concat(newEntries);
-          return true;
-        });
-      })
-      .catch(() => false);
   }
 
   function stopReplay() {
     if (VCR.replayTimer) { clearTimeout(VCR.replayTimer); VCR.replayTimer = null; }
+    VCR.replayGen++; // a page still loading is no longer wanted
   }
 
   function buildClickablePathPopupHtml(typeName, color, hopNames, tsMs, hash) {
@@ -1046,10 +1110,10 @@
     VCR.speed = speeds[(idx + 1) % speeds.length];
     localStorage.setItem('live-vcr-speed', VCR.speed);
     updateVCRUI();
-    // If replaying, restart with new speed
+    // If replaying, go on from the same packet at the new speed
     if (VCR.mode === 'REPLAY' && VCR.replayTimer) {
       stopReplay();
-      startReplay();
+      VCR.replayTick();
     }
   }
 
@@ -1204,6 +1268,8 @@
     return {
       id: pkt.id, hash: pkt.hash,
       raw: pkt.raw_hex,
+      // The "Multibyte only" filter reads the hash size from these.
+      raw_hex: pkt.raw_hex, frame_head: pkt.frame_head, route_type: pkt.route_type,
       path_json: pkt.path_json,
       resolved_path: pkt.resolved_path,
       _ts: new Date(pkt.timestamp || pkt.created_at).getTime(),
@@ -1305,11 +1371,22 @@
   if (typeof window !== 'undefined') window._live_packetTimestamp = packetTimestamp;
 
   function bufferPacket(pkt) {
+    // The counters follow what the mesh sends, also while paused or replaying.
+    // "Multibyte only" hides a packet from the counters too.
+    const isNewPacket = (!multibyteOnly || groupIsMultibyte([pkt])) && countedHashes.first(pkt.hash);
+    if (isNewPacket) {
+      packetCount++;
+      pktTimestamps.push(Date.now());
+      const countEl = document.getElementById('livePktCount');
+      if (countEl) countEl.textContent = packetCount;
+    }
+    // A replay plays its own pages and fetches what came in meanwhile.
+    if (VCR.mode === 'REPLAY') return;
     pkt._ts = packetTimestamp(pkt);
     const entry = { ts: pkt._ts, pkt };
-    VCR.buffer.push(entry);
+    if (!VCR.pastPage) VCR.buffer.push(entry);
     // Keep buffer capped at ~2000 — adjust playhead to avoid stale indices (#63)
-    if (VCR.buffer.length > 2000) {
+    if (!VCR.pastPage && VCR.buffer.length > 2000) {
       const trimCount = 500;
       VCR.buffer.splice(0, trimCount);
       if (VCR.playhead >= 0) {
@@ -1345,11 +1422,10 @@
       }
       updateTimeline();
     } else if (VCR.mode === 'PAUSED') {
-      VCR.missedCount++;
+      if (isNewPacket) VCR.missedCount++;
       updateVCRUI();
       updateTimeline();
     }
-    // In REPLAY mode, new packets just go to buffer, will be reached when playhead catches up
   }
 
   // === Timeline ===
@@ -1359,7 +1435,7 @@
     if (scopeMs === VCR.timelineFetchedScope) return;
     const since = new Date(Date.now() - scopeMs).toISOString();
     try {
-      const resp = await fetch(`/api/packets/timestamps?since=${encodeURIComponent(since)}`);
+      const resp = await CSApi.fetch(`/api/packets/timestamps?since=${encodeURIComponent(since)}`);
       if (resp.ok) {
         const timestamps = await resp.json(); // array of ISO strings
         VCR.timelineTimestamps = timestamps.map(t => new Date(t).getTime());
@@ -1438,44 +1514,13 @@
     } else if (VCR.scrubTs != null) {
       // Scrubbed to a specific time — hold there
       x = ((VCR.scrubTs - startTs) / scopeMs) * cw;
-    } else if (VCR.playhead >= 0 && VCR.playhead < VCR.buffer.length) {
-      const playTs = VCR.buffer[VCR.playhead].ts;
-      x = ((playTs - startTs) / scopeMs) * cw;
+    } else if (VCR.replayTs != null) {
+      x = ((VCR.replayTs - startTs) / scopeMs) * cw;
     } else {
       x = cw;
     }
     playheadEl.style.left = Math.max(0, Math.min(cw - 2, x)) + 'px';
   }
-
-  function handleTimelineClick(e) {
-    const canvas = document.getElementById('vcrTimeline');
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const pct = x / rect.width;
-    const now = Date.now();
-    const targetTs = now - VCR.timelineScope + pct * VCR.timelineScope;
-
-    // Find closest buffer entry
-    let closest = 0;
-    let minDist = Infinity;
-    VCR.buffer.forEach((entry, i) => {
-      const dist = Math.abs(entry.ts - targetTs);
-      if (dist < minDist) { minDist = dist; closest = i; }
-    });
-
-    // If click is before our buffer, fetch from DB
-    if (VCR.buffer.length === 0 || targetTs < VCR.buffer[0].ts - 5000) {
-      vcrRewind(now - targetTs);
-      return;
-    }
-
-    stopReplay();
-    VCR.playhead = closest;
-    vcrSetMode('REPLAY');
-    startReplay();
-  }
-
 
   /** Restore persisted state and attach listeners for the eight persisted
    * live-view toggles: heat, inferred hops, realistic, colour-by-hash,
@@ -1601,6 +1646,7 @@
   }
 
   async function init(app) {
+    const gen = ++pageGen;
     app.innerHTML = `
       <div class="live-page">
         <div id="liveMap" style="width:100%;height:100%;position:absolute;top:0;left:0;z-index:1"></div>
@@ -1612,7 +1658,7 @@
           </div>
           <div class="live-header-critical" data-live-header-critical>
             <span class="live-beacon" aria-label="WebSocket connection beacon"></span>
-            <div class="live-stat-pill live-stat-pill--critical"><span id="livePktCount">0</span> pkts</div>
+            <div class="live-stat-pill live-stat-pill--critical" title="Packets received since you opened this page, each counted once"><span id="livePktCount">0</span> pkts</div>
           </div>
           <!-- #1234: stats row promoted to a direct child of .live-header so
                the counters are always visible inline on mobile (single-row
@@ -1621,7 +1667,7 @@
           <div class="live-stats-row" data-live-stats-row>
             <div class="live-stat-pill"><span id="liveNodeCount">0</span> nodes</div>
             <div class="live-stat-pill anim-pill"><span id="liveAnimCount">0</span> active</div>
-            <div class="live-stat-pill rate-pill"><span id="livePktRate">0</span>/min</div>
+            <div class="live-stat-pill rate-pill" title="Packets in the last minute, each counted once"><span id="livePktRate">0</span>/min</div>
           </div>
           <!-- Reopen controls for the feed and legend. They live in the
                header so no panel can be drawn over them (the old
@@ -1720,6 +1766,7 @@
             <li data-desc="Repeater" tabindex="0"><span class="live-ring live-ring--repeater" aria-hidden="true"></span> <span class="legend-label">Bright white ring</span><span class="legend-long"> — repeater</span></li>
             <li data-desc="Companion, sensor or room" tabindex="0"><span class="live-ring live-ring--other" aria-hidden="true"></span> <span class="legend-label">Faded ring</span><span class="legend-long"> — companion / sensor / room</span></li>
           </ul>
+          ${window.LocationPrivacy ? window.LocationPrivacy.slotHtml('legend') : ''}
           </div>
         </div>
 
@@ -1757,7 +1804,6 @@
             <canvas id="vcrLcdCanvas" class="vcr-lcd-canvas" width="200" height="32" role="img" aria-label="VCR time display"></canvas>
             <div class="vcr-lcd-row vcr-lcd-pkts" id="vcrLcdPkts"></div>
           </div>
-          <div id="vcrPrompt" class="vcr-prompt hidden"></div>
         </div>
       </div>`;
 
@@ -1768,10 +1814,11 @@
     let mapCenter = [37.45, -122.0];
     let mapZoom = 9;
     try {
-      const mapCfg = await (await fetch('/api/config/map')).json();
+      const mapCfg = await (await CSApi.fetch('/api/config/map')).json();
       if (Array.isArray(mapCfg.center) && mapCfg.center.length === 2) mapCenter = mapCfg.center;
       if (typeof mapCfg.zoom === 'number') mapZoom = mapCfg.zoom;
     } catch { }
+    if (gen !== pageGen) return;
 
     // #1709: URL hash lat/lon/zoom is the highest-precedence viewport source.
     // Applied here so the very first setView() lands at the requested viewport
@@ -1790,6 +1837,10 @@
       markerZoomAnimation: true,
       preferCanvas: true
     }).setView(mapCenter, mapZoom);
+    // The tile credit, before the tiles so the control sees them (#2441).
+    // Bottom left: the bottom right is under the replay bar, the legend and
+    // the node detail; that corner already clears the bar and the feed panel.
+    if (typeof window.MC_addAttribution === 'function') window.MC_addAttribution(map, { position: 'bottomleft' });
 
     // 1. Create a custom pane for high-performance canvas animations
     map.createPane('animationsPane');
@@ -1917,66 +1968,21 @@
     }
     _rebindDPRListener();
 
-    const isDark = document.documentElement.getAttribute('data-theme') === 'dark' ||
-      (document.documentElement.getAttribute('data-theme') !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-    // #1420 — multi-provider dark-tile picker. Light mode unchanged.
-    let _liveDarkRefLayer = null;
-    function _liveResolveTile(dark) {
-      const reg = window.MC_TILE_PROVIDERS || {};
-      if (!dark) {
-        const lightId = (typeof window.MC_getLightTileProvider === 'function') ? window.MC_getLightTileProvider() : null;
-        const lp = lightId ? (reg[lightId] || null) : null;
-        if (lp && lp.url) {
-          return { url: (typeof lp.url === 'function' ? lp.url() : lp.url), attribution: lp.attribution || '© OpenStreetMap © CartoDB', refUrl: null };
-        }
-        return { url: TILE_LIGHT, attribution: '© OpenStreetMap © CartoDB', refUrl: null };
-      }
-      const id  = (typeof window.MC_getDarkTileProvider === 'function') ? window.MC_getDarkTileProvider() : 'carto-dark';
-      const p   = reg[id] || reg['carto-dark'] || {};
-      return {
-        url: (typeof p.url === 'function' ? p.url() : p.url) || (typeof p.baseUrl === 'function' ? p.baseUrl() : p.baseUrl) || TILE_DARK,
-        attribution: p.attribution || '© OpenStreetMap © CartoDB',
-        refUrl: p.refUrl || null
-      };
-    }
-    const liveAutoLayerGroup = L.layerGroup().addTo(map);
-
-    function _liveSyncDarkTiles(dark) {
-      const r = _liveResolveTile(dark);
-      tileLayer.setUrl(r.url);
-      if (tileLayer.options) tileLayer.options.attribution = r.attribution;
-      if (dark && r.refUrl) {
-        if (!_liveDarkRefLayer) {
-          _liveDarkRefLayer = L.tileLayer(r.refUrl, { maxZoom: 19, attribution: r.attribution }).addTo(liveAutoLayerGroup);
-        } else {
-          _liveDarkRefLayer.setUrl(r.refUrl);
-          if (!liveAutoLayerGroup.hasLayer(_liveDarkRefLayer)) _liveDarkRefLayer.addTo(liveAutoLayerGroup);
-        }
-      } else if (_liveDarkRefLayer) {
-        liveAutoLayerGroup.removeLayer(_liveDarkRefLayer);
-        _liveDarkRefLayer = null;
-      }
-      if (typeof window.MC_applyTileFilter === 'function') window.MC_applyTileFilter();
-      // #1420 parity with map.js — refresh visible attribution credit after provider swap.
-      // Make sure the map is loaded before trying to update the ui
-      if (map && map.attributionControl) {
-        try { map.attributionControl._update && map.attributionControl._update(); } catch (_) {}
-      }
-    }
-    const _liveInitTile = _liveResolveTile(isDark);
-    let tileLayer = L.tileLayer(_liveInitTile.url, { maxZoom: 19, attribution: _liveInitTile.attribution }).addTo(liveAutoLayerGroup);
-    if (isDark && _liveInitTile.refUrl) {
-      _liveDarkRefLayer = L.tileLayer(_liveInitTile.refUrl, { maxZoom: 19, attribution: _liveInitTile.attribution }).addTo(liveAutoLayerGroup);
-    }
-    if (typeof window.MC_applyTileFilter === 'function') window.MC_applyTileFilter();
-  
     // Add Zoom Control
     L.control.zoom({ position: 'topright' }).addTo(map);
 
-    // Add Layer Control, passing 'topright' to put it on the right
-    if (typeof window.MC_createLayerControl === 'function') {
-      window.MC_createLayerControl(map, liveAutoLayerGroup, 'topright');
-    }
+    // Shared theme-synced basemap; the provider picker goes on the right,
+    // after the zoom control.
+    _liveAutoTiles = window.MC_attachAutoTiles(map, {
+      controlPosition: 'topright',
+      // Keep the picker's list clear of what Live draws over the map's
+      // bottom right when it sits below the list: the replay bar, the
+      // legend or its toggle, the feed or its show button, a node detail.
+      bottomInset: function (list) {
+        return window.MC_layerListInset(list,
+          document.querySelectorAll('#vcrBar, .live-legend, .live-feed, .live-node-detail'));
+      },
+    });
 
     // Add custom Leaflet Control for Fullscreen
     const LiveFullscreenControl = L.Control.extend({
@@ -2020,21 +2026,6 @@
 
 
 
-    // Swap tiles when theme changes
-    const _themeObs = new MutationObserver(function () {
-      const dark = document.documentElement.getAttribute('data-theme') === 'dark' ||
-        (document.documentElement.getAttribute('data-theme') !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-      _liveSyncDarkTiles(dark);
-    });
-    _themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
-    // #1420 — re-render on customizer change.
-    window.addEventListener('mc-tile-provider-changed', function (e) {
-      const dark = document.documentElement.getAttribute('data-theme') === 'dark' ||
-        (document.documentElement.getAttribute('data-theme') !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-      if (e && e.detail && e.detail.type && e.detail.type !== (dark ? 'dark' : 'light')) return;
-      _liveSyncDarkTiles(dark);
-    });
-
     // #1485 — animations + trails need their own pane above markerPane.
     // PR #1334 moved node markers from L.circleMarker (overlayPane @ 400)
     // to L.marker+divIcon (markerPane @ 600); animations stayed in the
@@ -2054,8 +2045,10 @@
 
     injectSVGFilters();
     AreaFilter.init(document.getElementById('liveAreaFilter'));
-    AreaFilter.onChange(function () { loadNodes(); });
+    if (_areaChangeHandler) AreaFilter.offChange(_areaChangeHandler);
+    _areaChangeHandler = AreaFilter.onChange(function () { loadNodes(); });
     await loadNodes();
+    if (gen !== pageGen) return;
     // Build the heat layer only when the user wants it. It used to be built
     // unconditionally and torn down ~270 lines later, which was invisible
     // (no await in between, so no frame composited) but meant that any throw
@@ -2066,6 +2059,7 @@
     connectWS();
     initResizeHandler();
     initVCRHeightTracker();
+    initOverlayClearanceTracker();
     startRateCounter();
 
     // Check for packet replay from packets page (single or array of observations)
@@ -2100,7 +2094,7 @@
       // (cmd/server/types.go ObserverListResponse) — NOT a top-level array.
       // Bug #1136: previously parsed as array → map empty → region filter
       // dropped every packet.
-      fetch('/api/observers').then(function(r) { return r.json(); }).then(function(data) {
+      CSApi.fetch('/api/observers').then(function(r) { return r.json(); }).then(function(data) {
         setObserverIataMap(buildObserverIataMap(data));
       }).catch(function() { /* leave map empty; filter will hide all when active */ });
       RegionFilter.init(rfEl, { dropdown: true });
@@ -2195,7 +2189,7 @@
         if (!nodeFilterDropdown) return;
         if (!q || q.length < 1) { hideDropdown(); return; }
         try {
-          const resp = await fetch('/api/nodes/search?q=' + encodeURIComponent(q));
+          const resp = await CSApi.fetch('/api/nodes/search?q=' + encodeURIComponent(q));
           if (!resp.ok) { hideDropdown(); return; }
           const data = await resp.json();
           const nodes = (data && data.nodes) || [];
@@ -2292,6 +2286,7 @@
     (async function () {
       try {
         const gf = await api('/config/geo-filter', { ttl: 3600 });
+        if (gen !== pageGen) return;
         if (!gf || !gf.polygon || gf.polygon.length < 3) return;
         const geoColor = cssVar('--geo-filter-color') || '#3b82f6';
         const latlngs = gf.polygon.map(function (p) { return [p[0], p[1]]; });
@@ -2396,6 +2391,7 @@
     const legendEl = document.getElementById('liveLegend');
     initPanelChrome(feedEl, legendEl);
     initColourBy();
+    if (window.LocationPrivacy && legendEl) window.LocationPrivacy.hydrate(legendEl);
 
     // ── Live header / controls toggles (#1178, #1179) ──────────────────────
     // At narrow viewports (≤768px) the header collapses to a single
@@ -2652,6 +2648,7 @@
     function closeNodeDetail() {
       activeNodeDetailKey = null;
       nodeDetailPanel.classList.add('hidden');
+      if (window.LocationPrivacy) window.LocationPrivacy.pinUncertainty(map, null);
       nodeDetailBackdrop.classList.remove('active');
     }
     document.getElementById('nodeDetailClose').addEventListener('click', closeNodeDetail);
@@ -2697,11 +2694,7 @@
     });
 
     // === VCR event listeners ===
-    document.getElementById('vcrPauseBtn').addEventListener('click', () => {
-      if (VCR.mode === 'PAUSED') vcrUnpause();
-      else if (VCR.mode === 'REPLAY') { stopReplay(); vcrSetMode('PAUSED'); }
-      else vcrPause();
-    });
+    document.getElementById('vcrPauseBtn').addEventListener('click', vcrTogglePause);
     document.getElementById('vcrLiveBtn').addEventListener('click', vcrResumeLive);
     document.getElementById('vcrSpeedBtn').addEventListener('click', vcrSpeedCycle);
     document.getElementById('vcrRewindBtn').addEventListener('click', () => {
@@ -2860,8 +2853,8 @@
       if (VCR.mode === 'LIVE') updateVCRClock(Date.now());
     }, 1000);
 
-    // Prune stale nodes every 60 seconds
-    _pruneInterval = setInterval(pruneStaleNodes, 60000);
+    // Prune stale nodes every 60 seconds, and reload the hop nodes when they are due
+    _pruneInterval = setInterval(() => { pruneStaleNodes(); ensureHopResolver(); }, 60000);
 
     // Refresh relative timestamps in feed every 10 seconds (#701)
     _feedTimestampInterval = setInterval(function() {
@@ -2948,6 +2941,10 @@
 
   async function showNodeDetail(pubkey) {
     activeNodeDetailKey = pubkey;
+    if (window.LocationPrivacy) {
+      const mk = nodeMarkers[pubkey];
+      window.LocationPrivacy.pinUncertainty(map, (mk && mk._lpLatLng) || null);
+    }
     const panel = document.getElementById('liveNodeDetail');
     const content = document.getElementById('nodeDetailContent');
     panel.classList.remove('hidden');
@@ -2966,8 +2963,12 @@
       const roleColor = ROLE_COLORS[n.role] || '#6b7280';
       const roleLabel = (ROLE_LABELS[n.role] || n.role || 'unknown').replace(/s$/, '');
       const hasLoc = n.lat != null && n.lon != null;
-      const lastSeen = formatLiveTimestampHtml(n.last_seen);
-      const health = getHealthStatus(n.role, n.last_seen);
+      // Both endpoints carry certain activity; use the newest without changing
+      // the cached node.
+      const activityNode = Object.assign({}, n, { _lastHeard: stats.lastHeard });
+      const heardMs = window.getEffectiveHeardMs(activityNode);
+      const lastActivity = formatLiveTimestampHtml(heardMs);
+      const health = getHealthStatus(n.role, heardMs);
       const statusDot = health === 'healthy' ? 'health-green' : health === 'degraded' ? 'health-yellow' : 'health-red';
       const statusLabel = health === 'healthy' ? 'Online' : health === 'degraded' ? 'Degraded' : 'Offline';
 
@@ -2985,7 +2986,7 @@
             <code style="font-size:10px;word-break:break-all;">${escapeHtml(n.public_key)}</code>
           </div>
           <table style="font-size:12px;width:100%;border-collapse:collapse;">
-            <tr><td style="color:var(--text-muted);padding:4px 8px 4px 0;">Last Seen</td><td>${lastSeen}</td></tr>
+            <tr><td style="color:var(--text-muted);padding:4px 8px 4px 0;">Last Activity</td><td>${lastActivity}</td></tr>
             <tr><td style="color:var(--text-muted);padding:4px 8px 4px 0;">Adverts</td><td>${n.advert_count || 0}</td></tr>
             ${'configured_scope' in n && n.configured_scope !== null ? `<tr><td style="color:var(--text-muted);padding:4px 8px 4px 0;" title="Region scopes this node has configured, confirmed via an observer /neighbors report (status=responded) — concrete evidence (#1865).${n.configured_scope_at ? ' Last confirmed ' + escapeHtml(String(n.configured_scope_at)) + '.' : ''}">Configured scope <span style="color:var(--status-green-text)" role="img" aria-label="confirmed"><svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-check"/></svg></span></td><td>${n.configured_scope === '' ? '<span style="color:var(--text-muted)">none configured</span>' : `<code style="color:var(--link-color)">${escapeHtml(n.configured_scope)}</code>`}</td></tr>` : ''}
             ${'default_scope' in n ? `<tr><td style="color:var(--text-muted);padding:4px 8px 4px 0;">Scope</td><td>${n.default_scope === null ? '<span style="color:var(--text-muted)">—</span>'
@@ -2993,7 +2994,7 @@
   : `<code style="color:var(--link-color)">${escapeHtml(n.default_scope)}</code>`
 }</td></tr>` : ''}
             ${hasLoc ? `<tr><td style="color:var(--text-muted);padding:4px 8px 4px 0;">Location</td><td>${n.lat.toFixed(5)}, ${n.lon.toFixed(5)}</td></tr>` : ''}
-            ${stats.avgSnr != null ? `<tr><td style="color:var(--text-muted);padding:4px 8px 4px 0;">Avg SNR</td><td>${stats.avgSnr.toFixed(1)} dB</td></tr>` : ''}
+            ${stats.avgSnr != null ? `<tr><td style="color:var(--text-muted);padding:4px 8px 4px 0;">Direct SNR</td><td>${stats.avgSnr.toFixed(1)} dB</td></tr>` : ''}
             ${stats.avgHops != null ? `<tr><td style="color:var(--text-muted);padding:4px 8px 4px 0;">Avg Hops</td><td>${stats.avgHops.toFixed(1)}</td></tr>` : ''}
             ${stats.totalTransmissions || stats.totalPackets ? `<tr><td style="color:var(--text-muted);padding:4px 8px 4px 0;">Total Packets</td><td>${stats.totalTransmissions || stats.totalPackets}</td></tr>` : ''}
           </table>`;
@@ -3063,7 +3064,7 @@
               // "all below trust threshold" for the fallback message.
               var _msg = '1-byte filtered';
               if (_pathHopsBelowTrust(p.hops || [])) {
-                var _tt = (window.MC_getPathTrustThreshold ? window.MC_getPathTrustThreshold() : 1);
+                var _tt = (window.MC_getPathTrustThreshold ? window.MC_getPathTrustThreshold() : 2);
                 _msg = _tt + '-byte trust threshold (pathTrust.minHashBytesForMapping: ' + _tt + ')';
               }
               return `<div style="padding:3px 0;font-size:11px;line-height:1.4;color:var(--text-muted)">— (${_msg}) <span style="color:var(--text-muted)">(${p.count}×)</span></div>`;
@@ -3096,6 +3097,8 @@
   }
 
   async function loadNodes(beforeTs) {
+    const gen = pageGen;
+    if (!map) return;
     try {
       const aqs = AreaFilter.areaQueryString();
       // #1108 — honor region selector for visible map nodes unless
@@ -3119,6 +3122,7 @@
       const { nodes: list } = await fetchAllNodes(`${beforeQs}${aqs}${rqs}`, {
         safetyCap: window.LIVE_MAP_MAX_NODES || 10000,
       });
+      if (gen !== pageGen) return;
       var now = Date.now();
       // Time-scoped reload (VCR scrub/replay): reconcile against the existing
       // markers instead of tearing the layer down. addNodeMarker() already
@@ -3161,29 +3165,9 @@
         }
       });
       const _el2 = document.getElementById('liveNodeCount'); if (_el2) _el2.textContent = Object.keys(nodeMarkers).length;
-      // Initialize shared HopResolver with loaded nodes
-      if (window.HopResolver) HopResolver.init(list);
-      // Fetch affinity data for hop disambiguation
-      fetchAffinityData();
-      startAffinityRefresh();
+      // HopResolver needs every node, not this list: it can hold one region only.
+      ensureHopResolver();
     } catch (e) { console.error('Failed to load nodes:', e); }
-  }
-
-  let _affinityInterval = null;
-
-  async function fetchAffinityData() {
-    try {
-      const resp = await fetch('/api/analytics/neighbor-graph');
-      const graph = await resp.json();
-      if (window.HopResolver && HopResolver.setAffinity) {
-        HopResolver.setAffinity(graph);
-      }
-    } catch (e) { console.warn('Failed to fetch affinity data:', e); }
-  }
-
-  function startAffinityRefresh() {
-    if (_affinityInterval) clearInterval(_affinityInterval);
-    _affinityInterval = setInterval(fetchAffinityData, 60000);
   }
 
   function clearNodeMarkers() {
@@ -3192,7 +3176,6 @@
     nodeMarkers = {};
     nodeData = {};
     nodeActivity = {};
-    if (window.HopResolver) HopResolver.init([]);
     if (heatLayer) { map.removeLayer(heatLayer); heatLayer = null; }
   }
 
@@ -3203,61 +3186,75 @@
     return favs.filter(Boolean);
   }
 
-  function packetInvolvesFavorite(pkt) {
-    const favs = getFavoritePubkeys();
-    if (favs.length === 0) return false;
-    const decoded = pkt.decoded || {};
-    const payload = decoded.payload || {};
-    const hops = decoded.path?.hops || [];
-
-    // Full pubkeys: sender
-    if (payload.pubKey && favs.some(f => f === payload.pubKey)) return true;
-
-    // Observer: may be name or pubkey
-    const obs = pkt.observer_name || pkt.observer || '';
-    if (obs) {
-      if (favs.some(f => f === obs)) return true;
-      for (const nd of Object.values(nodeData)) {
-        if ((nd.name === obs || nd.public_key === obs) && favs.some(f => f === nd.public_key)) return true;
-      }
-    }
-
-    // Hops are truncated hex prefixes — match by prefix in either direction
-    for (const hop of hops) {
-      const h = (hop.id || hop.public_key || hop).toString().toLowerCase();
-      if (favs.some(f => f.toLowerCase().startsWith(h) || h.startsWith(f.toLowerCase()))) return true;
-    }
-
-    return false;
+  // The hex hops of one observation: its own path, else the decoded one.
+  function packetHops(pkt) {
+    if (pkt.path_json) return getParsedPath(pkt);
+    return ((pkt.decoded && pkt.decoded.path && pkt.decoded.path.hops) || [])
+      .map(function(h) { return String(h.id || h.public_key || h); });
   }
+
+  // The hops of one observation, with a node where that is certain. The
+  // "hide 1-byte hops" display preference has no say here (#1689).
+  function certainHops(pkt) {
+    const payload = (pkt.decoded && pkt.decoded.payload) || {};
+    const hops = packetHops(pkt);
+    if (!window.HopResolver) return hops.map(function(hop) { return { hop: hop, pubkey: null, name: null }; });
+    return HopResolver.resolvePath(hops, {
+      resolvedPath: window.getResolvedPath ? getResolvedPath(pkt) : null,
+      from: payload.pubKey, allowRevisit: payload.type === 'TRACE',
+    });
+  }
+
+  // A test for "sent, relayed or observed by a favorite". Build it once for a
+  // run over many packets: it reads the favorites and their names up front.
+  function favoriteMatcher() {
+    const keys = getFavoritePubkeys();
+    const favs = new Set(keys.map(k => k.toLowerCase()));
+    const names = new Set(keys.map(k => nodeData[k] && nodeData[k].name).filter(Boolean));
+    return function(pkt) {
+      if (!favs.size) return false;
+      const payload = (pkt.decoded && pkt.decoded.payload) || {};
+      if (payload.pubKey && favs.has(payload.pubKey.toLowerCase())) return true;
+      const obs = pkt.observer_name || pkt.observer || ''; // a name or a pubkey
+      if (names.has(obs) || favs.has(obs.toLowerCase())) return true;
+      return certainHops(pkt).some(e => e.pubkey && !e.unreliable && favs.has(e.pubkey.toLowerCase()));
+    };
+  }
+
+  function packetInvolvesFavorite(pkt) { return favoriteMatcher()(pkt); }
 
   function isNodeFavorited(pubkey) {
     return getFavoritePubkeys().some(f => f === pubkey);
   }
 
+  // Whether a packet was sent or relayed by a node of the filter. A picked node
+  // is a full pubkey and needs a hop that can only be that node. Typed text is
+  // a search: part of a name, the start of a pubkey, or the start of a raw hop.
   function packetInvolvesFilterNode(pkt, filterKeys) {
     if (!filterKeys.length) return true;
-    // #1689 r2 MAJOR: node-filter search semantics MUST be independent of
-    // the customizer's hide-1-byte-hops display preference. Letting the
-    // display toggle change search results silently fails the principle
-    // of least astonishment (operator searches for a node, hides 1-byte
-    // hops for chart readability, suddenly matches disappear). Chip
-    // rendering filters hops separately via MC_filterPathHops at the
-    // render boundary — see feedHops below.
-    const hops = (pkt.decoded?.path?.hops) || [];
-    for (const hop of hops) {
-      const h = (hop.id || hop.public_key || hop).toString().toLowerCase();
-      if (filterKeys.some(f => f.toLowerCase().startsWith(h) || h.startsWith(f.toLowerCase()))) return true;
-    }
-    return false;
+    const payload = (pkt.decoded && pkt.decoded.payload) || {};
+    const nodes = certainHops(pkt).map(e => e.unreliable ? { hop: e.hop } : e);
+    if (payload.pubKey) nodes.push({ pubkey: payload.pubKey, name: payload.name });
+    return filterKeys.some(function(key) {
+      const k = key.toLowerCase();
+      const full = /^[0-9a-f]{64}$/.test(k);
+      return nodes.some(function(n) {
+        const pk = (n.pubkey || '').toLowerCase();
+        if (full) return pk === k;
+        return pk.startsWith(k) || (n.hop || '').toLowerCase().startsWith(k) || (n.name || '').toLowerCase().includes(k);
+      });
+    });
   }
 
   function setNodeFilter(keys) {
     nodeFilterKeys = keys;
     nodeFilterTotal = 0;
     nodeFilterShown = 0;
+    filterTotalHashes.clear();
+    filterShownHashes.clear();
     localStorage.setItem('live-node-filter', keys.join(','));
     updateNodeFilterUI();
+    rebuildFeedList();
   }
 
   function updateNodeFilterUI() {
@@ -3308,6 +3305,8 @@
     // Aggregate VCR buffer by hash, then create one feed item per unique hash
     const byHash = new Map();
     for (const entry of VCR.buffer) {
+      // A replay has its whole page in the buffer, also what is still to come.
+      if (VCR.pastPage && entry.ts > VCR.replayTs) continue;
       const pkt = entry.pkt;
       const hash = pkt.hash;
       if (hash && byHash.has(hash)) {
@@ -3321,10 +3320,16 @@
     }
 
     // Sort by latest timestamp desc, take top 25
-    const sorted = [...byHash.values()].sort((a, b) => b.latestTs - a.latestTs).slice(0, 25);
+    const sorted = [...byHash.values()].sort((a, b) => b.latestTs - a.latestTs);
 
+    const isFavorite = favoriteMatcher();
+    let rows = 0;
     for (const group of sorted) {
+      if (rows === FEED_MAX_ITEMS) break;
       if (multibyteOnly && !groupIsMultibyte(group.packets)) continue;
+      if (showOnlyFavorites && !group.packets.some(isFavorite)) continue;
+      if (!group.packets.some(p => packetInvolvesFilterNode(p, nodeFilterKeys))) continue;
+      rows++;
       const pkt = Object.assign({}, group.latestPkt, { observation_count: group.count });
       const decoded = pkt.decoded || {};
       const header = decoded.header || {};
@@ -3336,12 +3341,7 @@
       // Find longest path across all observations for display
       let longestHops = decoded.path?.hops || [];
       for (const op of group.packets) {
-        let opHops = [];
-        if (op.path_json) {
-          try { opHops = getParsedPath(op); } catch {}
-        } else if (op.decoded?.path?.hops) {
-          opHops = op.decoded.path.hops;
-        }
+        const opHops = packetHops(op);
         if (opHops.length > longestHops.length) longestHops = opHops;
       }
 
@@ -3444,6 +3444,7 @@
     });
 
     marker.on('click', () => showNodeDetail(n.public_key));
+    if (window.LocationPrivacy) window.LocationPrivacy.bindUncertainty(map, marker, [n.lat, n.lon]);
 
     marker._baseColor = color;
     marker._baseSize = sizePx;
@@ -3536,10 +3537,7 @@
       if (!n) continue;
       var lastSeen = n._liveSeen || (n.last_heard ? new Date(n.last_heard).getTime() : null) || (n.last_seen ? new Date(n.last_seen).getTime() : null);
       if (lastSeen == null) continue;
-      // #2260: 'uncertain' (only a shared hop prefix seen) dims like stale;
-      // it only occurs for repeaters and rooms, which are never removed.
       var status = window.getNodeStatus ? getNodeStatus(n) : 'active';
-      if (status === 'uncertain') status = 'stale';
       var isInfra = n.role === 'repeater' || n.role === 'room';
       var marker = nodeMarkers[key];
       if (status === 'stale') {
@@ -3570,7 +3568,6 @@
     if (pruned) {
       var _el2 = document.getElementById('liveNodeCount');
       if (_el2) _el2.textContent = Object.keys(nodeMarkers).length;
-      if (window.HopResolver) HopResolver.init(Object.values(nodeData));
     }
     // Prune orphaned nodeActivity entries (nodes removed above or never tracked)
     for (var aKey in nodeActivity) {
@@ -3611,10 +3608,20 @@
   window._liveSetNodeFilter = setNodeFilter;
   window._liveFormatLiveTimestampHtml = formatLiveTimestampHtml;
   window._liveResolveHopPositions = resolveHopPositions;
+  window._liveSplitAtGaps = splitAtGaps;
+  window._liveSeenOnce = seenOnce;
+  window._liveCreateDrawnPathIndex = createDrawnPathIndex;
+  window._liveClaimSegments = claimSegments;
+  window._liveClaimNode = claimNode;
+  window._liveFinishedLead = finishedLead;
+  window._liveMarkSegmentDrawn = markSegmentDrawn;
   window._liveVcrSpeedCycle = vcrSpeedCycle;
   window._liveSpeedLabel = speedLabel;
   window._liveVcrPause = vcrPause;
   window._liveVcrResumeLive = vcrResumeLive;
+  window._liveVcrRewind = vcrRewind;
+  window._liveVcrTogglePause = vcrTogglePause;
+  window._liveSplitTrace = splitTrace;
   window._liveVcrSetMode = vcrSetMode;
   // #1207 test seams: expose production feed mutators so E2E can exercise
   // the real eviction guard / placeholder re-add path (not a test-local copy).
@@ -3626,18 +3633,20 @@
   // PR #1490 test seams: Expose internal state for Playwright assertions
   window._liveDrawAnimatedLine = drawAnimatedLine;
   window._liveTestSeams = {
+    setShowGhostHops: (v) => { showGhostHops = v; },
     getAnimCount: () => activeAnimations.length,
     isAnimating: () => isAnimating,
     getPathCount: () => (typeof recentPaths !== 'undefined' ? recentPaths.length : 0),
     wake: wakeCanvasEngine,
     getPulses: () => activePulses,
-    triggerPulse: pulseNode
+    triggerPulse: pulseNode,
+    getAnimStats: () => Object.assign({}, animStats)
   };
 
   async function replayRecent() {
     try {
       // Single bulk fetch with expand=observations — no N+1 calls
-      const resp = await fetch('/api/packets?limit=8&expand=observations');
+      const resp = await CSApi.fetch('/api/packets?limit=8&expand=observations');
       const data = await resp.json();
       const groups = (data.packets || []).reverse();
 
@@ -3714,11 +3723,27 @@
     for (var i = 0; i < packets.length; i++) {
       var p = packets[i];
       var size = window.MC_packetHashSize
-        ? window.MC_packetHashSize(p.raw_hex, p.route_type)
+        ? window.MC_packetHashSize(p.raw_hex || p.frame_head, p.route_type)
         : 0;
       if (size > 0) return size >= 2;
     }
     return false;
+  }
+
+  // Remembers the last max packet hashes: first(hash) is true once per packet,
+  // however many observers report it. Without a hash every call is a packet.
+  function seenOnce(max) {
+    const seen = new Set(); // insertion order, oldest first
+    return {
+      first(hash) {
+        if (!hash) return true;
+        if (seen.has(hash)) return false;
+        seen.add(hash);
+        if (seen.size > max) seen.delete(seen.values().next().value);
+        return true;
+      },
+      clear: () => seen.clear(),
+    };
   }
 
   // === UNIFIED PACKET RENDERER ===
@@ -3727,8 +3752,8 @@
   function renderPacketTree(packets, isReplay) {
     if (!packets || !packets.length) return;
     // "Multibyte only" filter: drop single-byte / unresolvable packets from the
-    // entire live view (feed, map, rain, counter — live AND replay). Placed
-    // above the counter so livePktCount reflects multibyte-only traffic.
+    // entire live view (feed, map, rain, live AND replay). bufferPacket leaves
+    // them out of the counters.
     if (multibyteOnly && !groupIsMultibyte(packets)) return;
     const first = packets[0];
     const decoded = first.decoded || {};
@@ -3741,21 +3766,14 @@
     notePacketGroup(first);
     const obsCount = packets.length;
 
-    // --- Counters ---
-    if (!isReplay) {
-      packetCount += obsCount;
-      pktTimestamps.push(Date.now());
-      const _el = document.getElementById('livePktCount'); if (_el) _el.textContent = packetCount;
-    }
-
     // --- Favorites filter ---
-    if (showOnlyFavorites && !packets.some(function(p) { return packetInvolvesFavorite(p); })) return;
+    if (showOnlyFavorites && !packets.some(favoriteMatcher())) return;
 
     // --- Node filter ---
     if (nodeFilterKeys.length) {
-      nodeFilterTotal++;
+      if (filterTotalHashes.first(first.hash)) nodeFilterTotal++;
       if (!packets.some(function(p) { return packetInvolvesFilterNode(p, nodeFilterKeys); })) return;
-      nodeFilterShown++;
+      if (filterShownHashes.first(first.hash)) nodeFilterShown++;
       updateNodeFilterUI();
     }
 
@@ -3777,7 +3795,7 @@
           var n = { public_key: key, name: p.name || key.slice(0,8), role: p.role || 'unknown', lat: p.lat, lon: p.lon, _liveSeen: Date.now() };
           nodeData[key] = n;
           addNodeMarker(n);
-          if (window.HopResolver) HopResolver.init(Object.values(nodeData));
+          if (window.HopResolver && HopResolver.ready()) HopResolver.add(n);
         } else if (nodeData[key]) {
           nodeData[key]._liveSeen = Date.now();
         }
@@ -3839,40 +3857,44 @@
       setTimeout(function() { addRainDrop(rp, variedHops); }, i * 150);
     });
 
+    // What earlier observations of this packet already drew on the map. A
+    // replay (feed card, Packets page) draws the packet again from scratch,
+    // so it gets a record of its own: its paths still share their hops with
+    // each other, but not with the live drawing.
+    var drawn = isReplay ? newDrawnRecord(Date.now()) : drawnPaths.get(first.hash, Date.now());
+    function pulseOnce(hp) {
+      if (!drawn || claimNode(drawn, hp)) pulseNode(hp.key, hp.pos, typeName, flyColour);
+    }
+
     // --- Extract all unique paths from observations ---
     // Prefer path_json (per-observer unique path) over decoded.path.hops (same for all)
     var allPaths = [];
     var seenPathKeys = new Set();
+    // A TRACE got this far along its path; the rest is drawn dashed.
+    var hopsCompleted = typeName === 'TRACE' && decoded.path ? decoded.path.hopsCompleted : null;
+    function addPaths(positions, raw) {
+      splitAtGaps(positions).forEach(function(run) {
+        if (run.length >= 2) allPaths.push({ hopPositions: run, raw: raw });
+        else if (hopsCompleted == null || run[0].at <= hopsCompleted) pulseOnce(run[0]);
+      });
+    }
     for (var qi = 0; qi < packets.length; qi++) {
       var qpkt = packets[qi];
       var qd = qpkt.decoded || {};
       var qp = qd.payload || {};
-      var hops;
-      if (qpkt.path_json) {
-        try { hops = getParsedPath(qpkt); } catch (e) { hops = qd.path?.hops || []; }
-      } else {
-        hops = qd.path?.hops || [];
-      }
+      var hops = packetHops(qpkt);
       var pathKey = hops.join(',');
       if (seenPathKeys.has(pathKey)) continue;
       seenPathKeys.add(pathKey);
       var hopPositions = resolveHopPositions(hops, qp, window.getResolvedPath ? getResolvedPath(qpkt) : null);
-      if (hopPositions.length >= 2) {
-        allPaths.push({ hopPositions: hopPositions, raw: qpkt.raw || first.raw });
-      } else if (hopPositions.length === 1) {
-        pulseNode(hopPositions[0].key, hopPositions[0].pos, typeName, flyColour);
-      }
+      addPaths(hopPositions, qpkt.raw || first.raw);
     }
 
     // If no multi-hop paths found, try the decoded path as fallback
     if (allPaths.length === 0) {
       var fallbackHops = decoded.path?.hops || [];
       var fallbackPositions = resolveHopPositions(fallbackHops, payload);
-      if (fallbackPositions.length >= 2) {
-        allPaths.push({ hopPositions: fallbackPositions, raw: first.raw });
-      } else if (fallbackPositions.length === 1) {
-        pulseNode(fallbackPositions[0].key, fallbackPositions[0].pos, typeName, flyColour);
-      }
+      addPaths(fallbackPositions, first.raw);
     }
 
     // --- Animate all unique paths simultaneously ---
@@ -3891,20 +3913,20 @@
       }
       firstPathDone = true;
       // For TRACE packets, split at hopsCompleted: solid for completed, dashed for remaining
-      var hopsCompleted = decoded.path && decoded.path.hopsCompleted;
-      if (typeName === 'TRACE' && hopsCompleted != null && hopsCompleted < allPaths[ai].hopPositions.length) {
-        var completedPositions = allPaths[ai].hopPositions.slice(0, hopsCompleted + 1);
-        var remainingPositions = allPaths[ai].hopPositions.slice(hopsCompleted);
+      if (hopsCompleted != null) {
+        var parts = splitTrace(allPaths[ai].hopPositions, hopsCompleted);
+        var completedPositions = parts.done;
+        var remainingPositions = parts.rest;
         if (completedPositions.length >= 2) {
-          animatePath(completedPositions, typeName, flyColour, allPaths[ai].raw, onHop, pktMeta);
+          animatePath(completedPositions, typeName, flyColour, allPaths[ai].raw, onHop, pktMeta, drawn);
         } else if (completedPositions.length === 1) {
-          pulseNode(completedPositions[0].key, completedPositions[0].pos, typeName, flyColour);
+          pulseOnce(completedPositions[0]);
         }
         if (remainingPositions.length >= 2) {
           drawDashedPath(remainingPositions, flyColour);
         }
       } else {
-        animatePath(allPaths[ai].hopPositions, typeName, flyColour, allPaths[ai].raw, onHop, pktMeta);
+        animatePath(allPaths[ai].hopPositions, typeName, flyColour, allPaths[ai].raw, onHop, pktMeta, drawn);
       }
     }
   }
@@ -3944,51 +3966,36 @@
   }
 
   function resolveHopPositions(hops, payload, resolvedPath) {
-    // Hoist sender GPS guard once — reject (0,0) as "no GPS"
+    // reject (0,0) as "no GPS"
     const hasValidGps = payload.lat != null && payload.lon != null
       && !(payload.lat === 0 && payload.lon === 0);
-    const senderLat = hasValidGps ? payload.lat : null;
-    const senderLon = hasValidGps ? payload.lon : null;
 
-    // Prefer server-side resolved_path when available
-    var resolvedMap;
-    if (resolvedPath && resolvedPath.length === hops.length && window.HopResolver && HopResolver.ready()) {
-      resolvedMap = HopResolver.resolveFromServer(hops, resolvedPath);
-      // Fill in any null entries from client-side fallback, preserving sender GPS context
-      var nullHops = hops.filter(function(h, i) { return !resolvedPath[i] && !resolvedMap[h]; });
-      if (nullHops.length) {
-        var fallback = HopResolver.resolve(nullHops, senderLat, senderLon, null, null, null);
-        for (var k in fallback) resolvedMap[k] = fallback[k];
-      }
-    } else {
-      // Delegate to shared HopResolver (from hop-resolver.js) instead of reimplementing
-      // Use HopResolver if available and initialized, otherwise fall back to simple lookup
-      resolvedMap = (window.HopResolver && HopResolver.ready())
-        ? HopResolver.resolve(hops, senderLat, senderLon, null, null, null)
-        : {};
-    }
-
-    // Convert HopResolver's map format to the array format live.js expects: {key, pos, name, known}
-    const raw = hops.map(hop => {
-      const r = resolvedMap[hop];
-      if (r && r.name && r.pubkey && !r.unreliable) {
-        // Look up coordinates from nodeData (HopResolver resolves name/pubkey but doesn't return lat/lon directly)
-        const node = nodeData[r.pubkey];
+    // Only a certain node gets a place (HopResolver.resolvePath).
+    const entries = window.HopResolver ? HopResolver.resolvePath(hops, {
+      resolvedPath: resolvedPath, from: payload.pubKey, allowRevisit: payload.type === 'TRACE',
+    }) : [];
+    let raw = hops.map((hop, i) => {
+      const e = entries[i];
+      if (e && e.pubkey && !e.unreliable) {
+        const node = nodeData[e.pubkey];
         if (node && node.lat != null && node.lon != null && !(node.lat === 0 && node.lon === 0)) {
-          return { key: r.pubkey, pos: [node.lat, node.lon], name: r.name, known: true };
+          return { key: e.pubkey, pos: [node.lat, node.lon], name: e.name, known: true };
         }
-        return { key: r.pubkey, pos: null, name: r.name, known: false };
+        return { key: e.pubkey, pos: null, name: e.name, known: false };
       }
       return { key: 'hop-' + hop, pos: null, name: hop, known: false };
     });
 
     // Add sender position as anchor if available
-    if (payload.pubKey && senderLat != null) {
+    if (payload.pubKey && hasValidGps) {
       const existing = raw.find(p => p.key === payload.pubKey);
       if (!existing) {
         raw.unshift({ key: payload.pubKey, pos: [payload.lat, payload.lon], name: payload.name || payload.pubKey.slice(0, 8), known: true });
       }
     }
+
+    // Place in the path: where it skips, a hop without a position is missing.
+    raw = raw.map((h, i) => Object.assign(h, { at: i }));
 
     if (!showGhostHops) return raw.filter(h => h.known);
 
@@ -4013,12 +4020,37 @@
     return raw.filter(h => h.pos != null);
   }
 
-  function animatePath(hopPositions, typeName, color, rawHex, onHop, pktMeta) {
+  // Cuts a path where a hop is missing, so no line joins two nodes that did not
+  // hear each other.
+  function splitAtGaps(hopPositions) {
+    const runs = [];
+    hopPositions.forEach(function(hp, i) {
+      if (i && hp.at === hopPositions[i - 1].at + 1) runs[runs.length - 1].push(hp);
+      else runs.push([hp]);
+    });
+    return runs;
+  }
+
+  // Splits a TRACE path at the hop it got to; that hop is in both parts.
+  function splitTrace(hopPositions, hopsCompleted) {
+    return {
+      done: hopPositions.filter(hp => hp.at <= hopsCompleted),
+      rest: hopPositions.filter(hp => hp.at >= hopsCompleted),
+    };
+  }
+
+  // drawn: the packet's drawnPaths record, or null to animate everything.
+  function animatePath(hopPositions, typeName, color, rawHex, onHop, pktMeta, drawn) {
     if (!animLayer || !pathsLayer) return;
-    if (activeAnims >= MAX_CONCURRENT_ANIMS) return;
+    if (activeAnims >= MAX_CONCURRENT_ANIMS) { animStats.pathsDropped++; return; }
+    // Claim only once the path will run, so a dropped path's segments can
+    // still be drawn by a later observation.
+    const isNew = drawn ? claimSegments(drawn, hopPositions) : null;
+    if (isNew && isNew.indexOf(true) === -1) return;
     activeAnims++;
     document.getElementById('liveAnimCount').textContent = activeAnims;
-    let hopIndex = 0;
+    // Skip the leading segments another observation has finished drawing.
+    let hopIndex = isNew ? finishedLead(drawn, hopPositions, isNew) : 0;
 
     function nextHop() {
       if (hopIndex >= hopPositions.length) {
@@ -4047,9 +4079,10 @@
       }
 
       const isGhost = hp.ghost;
+      const firstVisit = !drawn || claimNode(drawn, hp);
 
       if (isGhost) {
-        if (!nodeMarkers[hp.key]) {
+        if (firstVisit && !nodeMarkers[hp.key]) {
           const ghost = L.circleMarker(hp.pos, {
             radius: 3, fillColor: '#94a3b8', fillOpacity: 0.35, color: '#94a3b8', weight: 1, opacity: 0.5,
           }).addTo(animLayer);
@@ -4060,7 +4093,7 @@
             requestAnimationFrame(renderAnimations);
           }
         }
-      } else {
+      } else if (firstVisit) {
         pulseNode(hp.key, hp.pos, typeName, color);
       }
 
@@ -4069,9 +4102,16 @@
         const nextGhost = hopPositions[hopIndex + 1].ghost;
         const lineColor = (isGhost || nextGhost) ? '#94a3b8' : color;
         const lineOpacity = (isGhost || nextGhost) ? 0.3 : undefined;
-        drawAnimatedLine(hp.pos, nextPos, lineColor, () => { hopIndex++; nextHop(); }, lineOpacity, rawHex, pktMeta?.hash);
+        // A segment an earlier observation of this packet already drew still
+        // takes its time, so the rest of the path keeps its timing, but it is
+        // not drawn again.
+        const alreadyDrawn = !!isNew && !isNew[hopIndex];
+        drawAnimatedLine(hp.pos, nextPos, lineColor, () => {
+          if (isNew && !alreadyDrawn) markSegmentDrawn(drawn, hopPositions, hopIndex);
+          hopIndex++; nextHop();
+        }, lineOpacity, rawHex, pktMeta?.hash, alreadyDrawn);
       } else {
-        if (!isGhost) pulseNode(hp.key, hp.pos, typeName, color);
+        if (!isGhost && firstVisit) pulseNode(hp.key, hp.pos, typeName, color);
         hopIndex++; nextHop();
       }
     }
@@ -4310,7 +4350,7 @@
 
     const matrixGreen = '#00ff41';
     const TRAIL_LEN = Math.min(6, bytes.length);
-    const DURATION_MS = VCR.mode === 'REPLAY' ? 1100 / VCR.speed : 1100;
+    const DURATION_MS = VCR.mode === 'REPLAY' ? MATRIX_SEGMENT_MS / VCR.speed : MATRIX_SEGMENT_MS;
     const CHAR_INTERVAL = 0.06; // spawn a char every 6% of progress
     const charMarkers = [];
     let nextCharAt = CHAR_INTERVAL;
@@ -4401,7 +4441,7 @@
   function tickDt(obj, fieldName, now) {
     if (obj[fieldName] === null) obj[fieldName] = now;
     const rawDt = now - obj[fieldName];
-    const dt = Math.min(rawDt, 32);
+    const dt = Math.min(rawDt, ANIM_MAX_DT_MS);
     obj[fieldName] = now;
     const speed = VCR.mode === 'REPLAY' ? (VCR.speed || 1) : 1;
     return dt * speed;
@@ -4434,7 +4474,7 @@
     const isPaused = VCR.mode === 'PAUSED' || VCR.speed === 0;
 
     // High-refresh guard: cap redraw at ~60fps. Progress is time-based
-    // (tickDt reads each object's own elapsed delta, itself capped at 32ms),
+    // (tickDt reads each object's own elapsed delta, capped at ANIM_MAX_DT_MS),
     // so skipping a frame preserves motion exactly — this only stops 120/144Hz
     // displays from doing 2-2.4x the per-frame work for no visible benefit.
     // Skip only while running; paused frames fall through to the sleep path below.
@@ -4514,7 +4554,7 @@
 
       // Advance progress only if we are not paused
       if (!isPaused) {
-        anim.progress += scaledDt / 660;
+        anim.progress += scaledDt / (anim.durationMs || SEGMENT_MS);
       }
 
       const t = Math.min(1, anim.progress);
@@ -4537,7 +4577,7 @@
       const cull = (fromPt.x < 0 && toPt.x < 0) || (fromPt.x > W && toPt.x > W) ||
         (fromPt.y < 0 && toPt.y < 0) || (fromPt.y > H && toPt.y > H);
 
-      if (!cull) {
+      if (!cull && !anim.hidden) {
         const currentX = fromPt.x + (toPt.x - fromPt.x) * t;
         const currentY = fromPt.y + (toPt.y - fromPt.y) * t;
 
@@ -4579,7 +4619,7 @@
 
       // Handle completion
       if (t >= 1) {
-        createFadingLeafletLine(anim);
+        if (!anim.hidden) createFadingLeafletLine(anim);
         if (anim.onComplete) anim.onComplete();
         activeAnimations.splice(i, 1);
       }
@@ -4664,13 +4704,25 @@
     }
   }
 
-  function drawAnimatedLine(from, to, color, onComplete, overrideOpacity, rawHex, hash) {
+  // hidden: run the segment's time on the animation clock without drawing it.
+  function drawAnimatedLine(from, to, color, onComplete, overrideOpacity, rawHex, hash, hidden) {
     // GUARD: Prevent stale callbacks from pushing to a destroyed map
     if (!map || !animCtx) {
       if (onComplete) onComplete();
       return;
     }
 
+    if (hidden) {
+      activeAnimations.push({
+        from: from, to: to, progress: 0, lastTick: null, hidden: true,
+        durationMs: matrixMode ? MATRIX_SEGMENT_MS : SEGMENT_MS,
+        onComplete: onComplete
+      });
+      wakeCanvasEngine();
+      return;
+    }
+
+    animStats.segmentsStarted++;
     if (matrixMode) return drawMatrixLine(from, to, color, onComplete, rawHex);
 
     const mainOpacity = overrideOpacity ?? 0.8;
@@ -4806,13 +4858,109 @@
   // packets[] stores all observations for replay.
   const feedDedup = new Map();
   const DEDUP_WINDOW = 30000;
+  const FEED_MAX_ITEMS = 25;
+
+  // Per-packet memory of what the live map already animated: hop segments
+  // and pulsed nodes. A busy packet arrives as one WS message per observation
+  // (dozens, over several seconds), and most of their paths share their first
+  // hops. Only what a new observation adds is animated. Records expire with
+  // the feed's DEDUP_WINDOW; the index keeps at most DRAWN_MAX_PACKETS.
+  const DRAWN_MAX_PACKETS = 200;
+
+  // segs: segment key -> true once its drawing has finished.
+  function newDrawnRecord(now) {
+    return { ts: now, segs: new Map(), nodes: new Set() };
+  }
+
+  function createDrawnPathIndex(windowMs, maxPackets) {
+    const byHash = new Map(); // insertion order = creation order, oldest first
+    function evict(now) {
+      for (const [hash, rec] of byHash) {
+        if (byHash.size <= maxPackets && now - rec.ts < windowMs) break;
+        byHash.delete(hash);
+      }
+    }
+    return {
+      // The record for one packet, created on first use. Null without a hash:
+      // such packets cannot be matched, so nothing is deduplicated for them.
+      get(hash, now) {
+        if (!hash) return null;
+        let rec = byHash.get(hash);
+        if (rec && now - rec.ts >= windowMs) { byHash.delete(hash); rec = null; }
+        if (!rec) {
+          rec = newDrawnRecord(now);
+          byHash.set(hash, rec);
+          evict(now);
+        }
+        return rec;
+      },
+      size: () => byHash.size,
+      clear: () => byHash.clear(),
+    };
+  }
+
+  // Where a hop is drawn, as a dedup key. A ghost hop (unresolved, or
+  // resolved without coordinates) is placed between its own path's known
+  // neighbours, so the same prefix lands in a different place on each path:
+  // its position is part of the key.
+  function hopDedupKey(hp) {
+    return hp.ghost ? hp.key + '@' + hp.pos[0].toFixed(5) + ',' + hp.pos[1].toFixed(5) : hp.key;
+  }
+
+  function segmentKey(hopPositions, i) {
+    return hopDedupKey(hopPositions[i]) + '>' + hopDedupKey(hopPositions[i + 1]);
+  }
+
+  // Marks each segment of a path as drawn for the packet; returns, per
+  // segment, whether it was new. Segments are directed (A>B is not B>A).
+  function claimSegments(rec, hopPositions) {
+    const isNew = [];
+    for (let i = 0; i < hopPositions.length - 1; i++) {
+      const seg = segmentKey(hopPositions, i);
+      const fresh = !rec.segs.has(seg);
+      if (fresh) rec.segs.set(seg, false);
+      isNew.push(fresh);
+    }
+    return isNew;
+  }
+
+  // Segment i of the path has finished drawing.
+  function markSegmentDrawn(rec, hopPositions, i) {
+    rec.segs.set(segmentKey(hopPositions, i), true);
+  }
+
+  // How many of the path's first segments an earlier observation has already
+  // drawn to the end. The path can start after them: the earlier dot has
+  // passed that point. A segment still drawing is not counted, so a path
+  // delivered alongside the earlier one (Realistic mode, replay) keeps its
+  // timing.
+  function finishedLead(rec, hopPositions, isNew) {
+    let n = 0;
+    while (n < isNew.length && !isNew[n] && rec.segs.get(segmentKey(hopPositions, n)) === true) n++;
+    return n;
+  }
+
+  // True the first time a node is claimed for the packet.
+  function claimNode(rec, hp) {
+    const key = hopDedupKey(hp);
+    if (rec.nodes.has(key)) return false;
+    rec.nodes.add(key);
+    return true;
+  }
+
+  const drawnPaths = createDrawnPathIndex(DEDUP_WINDOW, DRAWN_MAX_PACKETS);
+
+  // #1207: keep the newest FEED_MAX_ITEMS rows, but never evict the
+  // empty-state placeholder.
+  function trimFeed(feed) {
+    const items = feed.querySelectorAll('.live-feed-item');
+    for (let i = items.length - 1; i >= FEED_MAX_ITEMS; i--) feed.removeChild(items[i]);
+  }
 
   function addFeedItem(icon, typeName, payload, hops, color, pkt) {
     const feedPanel = document.getElementById('liveFeed');
     const feed = feedPanel ? feedPanel.querySelector('.panel-content') : null;
     if (!feed) return;
-    if (showOnlyFavorites && !packetInvolvesFavorite(pkt)) return;
-
     const hash = pkt.hash;
     const incomingObs = pkt.observation_count || 1;
 
@@ -4832,13 +4980,17 @@
           if (ref) ref.after(badge); else entry.element.appendChild(badge);
         }
         badge.innerHTML = '<svg class="ph-icon" aria-hidden="true"><use href="/icons/phosphor-sprite.svg#ph-eye"/></svg> ' + entry.count;
-        // Flash + move to top
-        entry.element.classList.remove('live-feed-enter');
-        void entry.element.offsetWidth; // force reflow
-        entry.element.classList.add('live-feed-enter');
-        requestAnimationFrame(() => requestAnimationFrame(() => entry.element.classList.remove('live-feed-enter')));
-        // Re-add to DOM top (works even if it was trimmed out)
-        feed.prepend(entry.element);
+        // Update the row where it is. A busy packet is heard dozens of times
+        // over several seconds; hiding the row again (live-feed-enter is
+        // opacity 0) and moving it to the top on every observation made the
+        // feed flicker and forced a layout each time. Only a row already
+        // trimmed out of the feed comes back, at the top, as a new arrival.
+        if (!entry.element.isConnected) {
+          entry.element.classList.add('live-feed-enter');
+          feed.prepend(entry.element);
+          requestAnimationFrame(() => requestAnimationFrame(() => entry.element.classList.remove('live-feed-enter')));
+          trimFeed(feed);
+        }
         // Update timestamp to latest observation (#701)
         var _dedupTimeSpan = entry.element.querySelector('.feed-time');
         if (_dedupTimeSpan) {
@@ -4886,11 +5038,7 @@
     item.addEventListener('click', () => showFeedCard(item, pkt, color));
     feed.prepend(item);
     requestAnimationFrame(() => requestAnimationFrame(() => item.classList.remove('live-feed-enter')));
-    // #1207: trim to 25 items, but never evict the empty-state placeholder.
-    while (feed.querySelectorAll('.live-feed-item').length > 25) {
-      var _items = feed.querySelectorAll('.live-feed-item');
-      feed.removeChild(_items[_items.length - 1]);
-    }
+    trimFeed(feed);
 
     // Register
     if (hash) {
@@ -4962,6 +5110,9 @@
   }
 
   function destroy() {
+    pageGen++;
+    if (_areaChangeHandler) { AreaFilter.offChange(_areaChangeHandler); _areaChangeHandler = null; }
+    if (AreaFilter.destroy) AreaFilter.destroy();
     // #1514 S3 — drain onComplete callbacks BEFORE clearing the array. Audio
     // `onHop` hooks rely on these firing exactly once per queued animation;
     // previously destroy() dropped them silently when navigating away with
@@ -4999,7 +5150,6 @@
     if (_rateCounterInterval) { clearInterval(_rateCounterInterval); _rateCounterInterval = null; }
     if (_pruneInterval) { clearInterval(_pruneInterval); _pruneInterval = null; }
     if (_feedTimestampInterval) { clearInterval(_feedTimestampInterval); _feedTimestampInterval = null; }
-    if (_affinityInterval) { clearInterval(_affinityInterval); _affinityInterval = null; }
     // Unsubscribe rather than close: the socket belongs to app.js and the
     // rest of the app still needs it.
     if (wsHandler) { offWS(wsHandler); wsHandler = null; }
@@ -5007,16 +5157,15 @@
       RegionFilter.offChange(regionFilterChangeHandler);
       regionFilterChangeHandler = null;
     }
-    if (map) { map.remove(); map = null; }
-    if (_onResize) {
-      window.removeEventListener('resize', _onResize);
-      window.removeEventListener('orientationchange', _onResize);
-      if (window.visualViewport) window.visualViewport.removeEventListener('resize', _onResize);
-    }
+    if (window.RegionFilter && typeof RegionFilter.destroy === 'function') RegionFilter.destroy();
+    if (_liveAutoTiles) { _liveAutoTiles.destroy(); _liveAutoTiles = null; }
+    if (map) { window.MC_safeRemoveMap(map); map = null; }
+    if (_resizeCleanup) { _resizeCleanup(); _resizeCleanup = null; }
     window.removeEventListener('resize', syncMapControlsInset);
     window.removeEventListener('resize', syncTopInsets);
     if (_headerObserver) { _headerObserver.disconnect(); _headerObserver = null; }
     if (_vcrHeightCleanup) { try { _vcrHeightCleanup(); } catch (_) {} _vcrHeightCleanup = null; }
+    if (_overlayClearanceCleanup) { try { _overlayClearanceCleanup(); } catch (_) {} _overlayClearanceCleanup = null; }
     // Restore #app height to CSS default
     const appEl = document.getElementById('app');
     if (appEl) appEl.style.height = '';
@@ -5048,9 +5197,12 @@
     activeNodeDetailKey = null;
     recentPaths = [];
     packetCount = 0; activeAnims = 0;
+    countedHashes.clear();
     nodeActivity = {}; pktTimestamps = [];
     feedDedup.clear();
-    VCR.buffer = []; VCR.playhead = -1; VCR.mode = 'LIVE'; VCR.missedCount = 0; VCR.speed = _initialSpeed; VCR.replayGen = 0;
+    drawnPaths.clear();
+    VCR.buffer = []; VCR.playhead = -1; VCR.mode = 'LIVE'; VCR.missedCount = 0; VCR.speed = _initialSpeed;
+    VCR.pastPage = false; VCR.replayTs = null; VCR.scrubTs = null; VCR.frozenNow = null;
   }
 
   let _themeRefreshHandler = null;

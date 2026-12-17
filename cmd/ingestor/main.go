@@ -88,6 +88,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("db: %v", err)
 	}
+	store.pathTrust = cfg.GetPathTrust()
 	defer store.Close()
 	log.Printf("SQLite opened: %s", cfg.DBPath)
 
@@ -168,6 +169,19 @@ func main() {
 	// set grows. Built here so the approved-channels refresh can kick it;
 	// started below, once the write path is ready.
 	keyBackfill := newKeyBackfiller(store, keySet, regionSet)
+
+	// #2107: catalogue names that stored traffic confirms, as the lowest key
+	// tier. Promoted keys are put in force before ingest starts, so they do
+	// not depend on the catalogue being reachable; the fetch and the gates
+	// run later in the background.
+	var catalogKeys *catalogKeyWorker
+	if cfg.CatalogKeysEnabled() {
+		catalogKeys = newCatalogKeyWorker(store, cfg.CatalogKeysSettings(), keySet, regionSet, keyBackfill.Kick)
+		if err := catalogKeys.apply(context.Background()); err != nil {
+			log.Printf("[catalog] loading promoted keys: %v", err)
+		}
+		log.Printf("[catalog] catalogue key tier enabled: %s, refreshing every %v", cfg.CatalogKeysSettings().url, cfg.CatalogKeysSettings().refresh)
+	}
 	if cfg.ApprovedChannelsEnabled() {
 		go func() {
 			t := time.NewTicker(approvedChannelsRefresh)
@@ -211,6 +225,7 @@ func main() {
 		// registration across reconnects returns the same state so
 		// counters accumulate across the process lifetime.
 		status := RegisterSourceStatus(tag, source.Broker)
+		subs := &subscriptionManager{}
 
 		opts.SetOnConnectHandler(func(c mqtt.Client) {
 			log.Printf("MQTT [%s] connected to %s as client %s", tag, source.Broker, opts.ClientID)
@@ -224,19 +239,15 @@ func main() {
 			if len(topics) == 0 {
 				topics = []string{"meshcore/#"}
 			}
-			for _, t := range topics {
-				token := c.Subscribe(t, 0, nil)
-				token.Wait()
-				if token.Error() != nil {
-					log.Printf("MQTT [%s] subscribe error for %s: %v", tag, t, token.Error())
-				} else {
-					log.Printf("MQTT [%s] subscribed to %s", tag, t)
-				}
-			}
+			// Checks SUBACK return codes and retries rejected
+			// subscriptions; supersedes retry loops from the previous
+			// connection (see subscribe_retry.go).
+			subs.start(c, tag, topics)
 		})
 
 		opts.SetConnectionLostHandler(func(c mqtt.Client, err error) {
 			log.Printf("MQTT [%s] disconnected from %s: %v", tag, source.Broker, err)
+			subs.stop()
 			status.MarkDisconnect(time.Now(), err)
 		})
 
@@ -462,6 +473,9 @@ func main() {
 	keyBackfillCtx, stopKeyBackfill := context.WithCancel(context.Background())
 	defer stopKeyBackfill()
 	keyBackfillDone := keyBackfill.Start(keyBackfillCtx)
+	if catalogKeys != nil {
+		catalogKeys.Start(keyBackfillCtx)
+	}
 	// After the gate: ingest is live, the backfill yields to it between chunks.
 	// No-op when the index is off or already covers its window.
 	store.ScheduleObservationHopsBackfill()
@@ -759,8 +773,7 @@ func main() {
 	// #1784: the neighbor builder is the first real consumer of the
 	// path-trust threshold. Resolved once here so every tick shares the
 	// same operator-configured value.
-	neighborTrust := cfg.GetPathTrust()
-	stopNeighborBuilder := store.StartNeighborEdgesBuilder(NeighborEdgesBuilderInterval, &neighborTrust)
+	stopNeighborBuilder := store.StartNeighborEdgesBuilder(NeighborEdgesBuilderInterval, &store.pathTrust)
 	defer stopNeighborBuilder()
 	log.Printf("[neighbor-build] enabled (interval=%s)", NeighborEdgesBuilderInterval)
 
@@ -951,6 +964,22 @@ func buildForceReconnectFn(client mqtt.Client, tag string) func() {
 	}
 }
 
+// mqttTopicParts reads only the four routing fields. Keep any suffix intact
+// so joining the fields still reconstructs the topic for redacted diagnostics.
+// Caller-provided storage avoids allocating a slice for every message (#2608).
+func mqttTopicParts(topic string, fields *[5]string) []string {
+	for i := 0; i < len(fields)-1; i++ {
+		head, tail, more := strings.Cut(topic, "/")
+		fields[i] = head
+		if !more {
+			return fields[:i+1]
+		}
+		topic = tail
+	}
+	fields[len(fields)-1] = topic
+	return fields[:]
+}
+
 func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, channelKeys map[string]string, regionSet *regionKeySet, cfg *Config) {
 	// Liveness watchdog (#1212): record receipt before any processing so a
 	// slow handler still counts as "source is alive". Cheap atomic store.
@@ -962,7 +991,13 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 	}()
 
 	topic := m.Topic()
-	parts := strings.Split(topic, "/")
+	// Skip status/connection topics
+	if topic == "meshcore/status" || topic == "meshcore/events/connection" {
+		return
+	}
+
+	var fields [5]string
+	parts := mqttTopicParts(topic, &fields)
 
 	var msg map[string]interface{}
 	if err := json.Unmarshal(m.Payload(), &msg); err != nil {
@@ -1018,11 +1053,6 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 				handleClientNodeNames(store, tag, parts[2], msg)
 			}
 		}
-		return
-	}
-
-	// Skip status/connection topics
-	if topic == "meshcore/status" || topic == "meshcore/events/connection" {
 		return
 	}
 
@@ -1124,9 +1154,9 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 		}
 		// observer.last_seen is "when did the analyzer last hear from this
 		// observer" — fundamentally an ingest-time question. Passing "" makes
-		// UpsertObserverAt use time.Now(), independent of the envelope timestamp
+		// UpsertObserverStatusAt use time.Now(), independent of the envelope timestamp
 		// (which can be stale/skewed even when well-formed). See #1465.
-		if err := store.UpsertObserverAt(observerID, name, iata, meta, ""); err != nil {
+		if err := store.UpsertObserverStatusAt(observerID, name, iata, meta, ""); err != nil {
 			log.Printf("MQTT [%s] observer status error: %v", tag, err)
 		}
 		if err := store.RecordObserverRadios(observerID, extractRadioReports(msg), time.Now()); err != nil {
@@ -1187,13 +1217,9 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 			// with the 8-char prefix, so the rest of the topic is preserved
 			// for debugging without leaking the full identifier.
 			redactedTopic := topic
-			if len(parts) > 2 {
-				redactedParts := make([]string, len(parts))
-				copy(redactedParts, parts)
-				if len(parts[2]) > 8 {
-					redactedParts[2] = parts[2][:8]
-				}
-				redactedTopic = strings.Join(redactedParts, "/")
+			if len(obs) > 8 {
+				parts[2] = obs[:8]
+				redactedTopic = strings.Join(parts, "/")
 			}
 			log.Printf("MQTT [%s] decode error: %v (topic=%s observer=%.8s rawHexLen=%d)", tag, err, redactedTopic, obs, len(rawHex))
 			return
@@ -1266,7 +1292,9 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 
 		// For ADVERT packets with known coordinates, enforce geo_filter before
 		// storing anything — drop the entire message if outside the area.
-		if decoded.Header.PayloadTypeName == "ADVERT" && decoded.Payload.PubKey != "" {
+		isAdvert := decoded.Header.PayloadTypeName == "ADVERT" && decoded.Payload.PubKey != ""
+		foreign := false
+		if isAdvert {
 			ok, reason := ValidateAdvert(&decoded.Payload)
 			if !ok {
 				log.Printf("MQTT [%s] skipping corrupted ADVERT: %s", tag, reason)
@@ -1292,7 +1320,6 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 				})
 				return
 			}
-			foreign := false
 			if !NodePassesGeoFilter(decoded.Payload.Lat, decoded.Payload.Lon, cfg.GeoFilter) {
 				if cfg.ForeignAdverts.IsDropMode() {
 					return
@@ -1312,12 +1339,23 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 				log.Printf("MQTT [%s] foreign advert: node=%s name=%s lat=%.4f lon=%.4f observer=%s",
 					tag, truncPK, sanitizeLogString(decoded.Payload.Name), lat, lon, sanitizeLogString(firstNonEmpty(mqttMsg.Origin, observerID)))
 			}
-			pktData := BuildPacketData(mqttMsg, decoded, observerID, region, regionSet)
-			pktData.Foreign = foreign
-			isNew, err := store.InsertTransmission(pktData)
-			if err != nil {
-				log.Printf("MQTT [%s] db insert error: %v", tag, err)
+		}
+
+		pktData := BuildPacketData(mqttMsg, decoded, observerID, region, regionSet)
+		pktData.Foreign = foreign
+		if observerID != "" {
+			// Register an accepted packet's receiver before InsertTransmission resolves
+			// its observer_idx. A NULL index would also prevent replay deduplication.
+			name := clampObserverField(mqttMsg.Origin, maxObserverTextLen)
+			if err := store.UpsertObserverAt(observerID, name, pktData.Region, nil, ""); err != nil {
+				log.Printf("MQTT [%s] observer upsert error: %v", tag, err)
 			}
+		}
+		isNew, err := store.InsertTransmission(pktData)
+		if err != nil {
+			log.Printf("MQTT [%s] db insert error: %v", tag, err)
+		}
+		if isAdvert {
 			role := advertRole(decoded.Payload.Flags)
 			if err := store.UpsertNode(decoded.Payload.PubKey, decoded.Payload.Name, role, decoded.Payload.Lat, decoded.Payload.Lon, pktData.Timestamp); err != nil {
 				log.Printf("MQTT [%s] node upsert error: %v", tag, err)
@@ -1344,13 +1382,6 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 					log.Printf("MQTT [%s] node default_scope update error: %v", tag, err)
 				}
 			}
-		} else {
-			// Non-ADVERT packets: store normally (routing/channel messages from
-			// in-area observers are relevant regardless of relay hop origin).
-			pktData := BuildPacketData(mqttMsg, decoded, observerID, region, regionSet)
-			if _, err := store.InsertTransmission(pktData); err != nil {
-				log.Printf("MQTT [%s] db insert error: %v", tag, err)
-			}
 		}
 
 		// Shared guest key: if this is a repeater reply under the shared key
@@ -1358,23 +1389,6 @@ func handleMessage(store *Store, tag string, source MQTTSource, m mqtt.Message, 
 		// the shared key. Cheap and silent for everything else.
 		if sharedGuest != nil {
 			sharedGuest.Handle(observerID, decoded, time.Now().UTC())
-		}
-
-		// Upsert observer
-		if observerID != "" {
-			origin, _ := msg["origin"].(string)
-			origin = clampObserverField(origin, maxObserverTextLen)
-			// Use effective region: payload > topic > source config (#788)
-			effectiveRegion := region
-			if mqttMsg.Region != "" {
-				effectiveRegion = mqttMsg.Region
-			}
-			// Same as the status-path call above: observer.last_seen is ingest
-			// time, not envelope time. Per-packet rxTime (stored in observations
-			// via InsertTransmission) still uses envelope time. See #1465.
-			if err := store.UpsertObserverAt(observerID, origin, effectiveRegion, nil, ""); err != nil {
-				log.Printf("MQTT [%s] observer upsert error: %v", tag, err)
-			}
 		}
 
 		return
@@ -1670,8 +1684,11 @@ func extractObserverMeta(msg map[string]interface{}) *ObserverMeta {
 			hasData = true
 		}
 	}
+	// 0 is the firmware's noise floor before its first calibration
+	// (RadioLibWrappers.cpp sets _noise_floor = 0 on begin and reset), not a
+	// reading: stored as no value.
 	if v := nestedOrTopLevel(stats, msg, "noise_floor"); v != nil {
-		if f, ok := toFloat64(v); ok {
+		if f, ok := toFloat64(v); ok && f != 0 {
 			meta.NoiseFloor = &f
 			hasData = true
 		}
@@ -2033,24 +2050,45 @@ func matchingRegions(regionKeys map[string][]byte, payloadType byte, payloadRaw 
 	if code1 == "0000" || len(regionKeys) == 0 || len(payloadRaw) == 0 {
 		return nil
 	}
+	want, ok := parseCode1(code1)
+	if !ok {
+		return nil
+	}
 	var matched []string
+	var sum [sha256.Size]byte
+	pt := [1]byte{payloadType}
 	for name, key := range regionKeys {
 		mac := hmac.New(sha256.New, key)
-		mac.Write([]byte{payloadType})
+		mac.Write(pt[:])
 		mac.Write(payloadRaw)
-		hmacBytes := mac.Sum(nil)
-		code := uint16(hmacBytes[0]) | uint16(hmacBytes[1])<<8
-		if code == 0 {
-			code = 1
-		} else if code == 0xFFFF {
-			code = 0xFFFE
-		}
-		codeBytes := [2]byte{byte(code & 0xFF), byte(code >> 8)}
-		if strings.ToUpper(hex.EncodeToString(codeBytes[:])) == code1 {
+		if regionCode(mac.Sum(sum[:0])) == want {
 			matched = append(matched, name)
 		}
 	}
 	return matched
+}
+
+// regionCode is the 16-bit transport code an HMAC-SHA256 sum yields: its
+// first two bytes, little-endian, with 0000 and FFFF clamped because the
+// firmware reserves them (TransportKeyStore.cpp, calcTransportCode).
+func regionCode(sum []byte) uint16 {
+	code := uint16(sum[0]) | uint16(sum[1])<<8
+	if code == 0 {
+		code = 1
+	} else if code == 0xFFFF {
+		code = 0xFFFE
+	}
+	return code
+}
+
+// parseCode1 turns code1 as the decoder reports it (the two code bytes in
+// wire order, as hex) into the value regionCode returns.
+func parseCode1(code1 string) (uint16, bool) {
+	b, err := hex.DecodeString(code1)
+	if err != nil || len(b) != 2 {
+		return 0, false
+	}
+	return uint16(b[0]) | uint16(b[1])<<8, true
 }
 
 // Version info (set via ldflags)

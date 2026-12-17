@@ -21,6 +21,11 @@ const (
 	// NotifyObserverOfflineOwn: offline/online mails for the observers bound
 	// to the user's own MQTT login. Open to every role, off by default.
 	NotifyObserverOfflineOwn = "observer.offline.own"
+	// NotifyRepeaterClaimRequest: a mail when someone asks to join the
+	// claimers of a repeater the user may review requests for (#2537). Open
+	// to every role, on by default; only offered while the analyzer's
+	// claim approval policy is claimers or admin.
+	NotifyRepeaterClaimRequest = "repeater.claim_request"
 )
 
 // Subject states.
@@ -44,6 +49,9 @@ var (
 	OwnerNotifyEvents = []string{NotifyObserverOfflineOwn}
 	// AdminNotifyEvents are open to admins only and off by default.
 	AdminNotifyEvents = []string{NotifyForeignNew, NotifyObserverOffline}
+	// ClaimNotifyEvents are open to every user and chosen by default. They
+	// are mailed when the event happens, not by the evaluator.
+	ClaimNotifyEvents = []string{NotifyRepeaterClaimRequest}
 )
 
 // ErrWatchLimit: the user already watches the maximum number of nodes.
@@ -54,7 +62,8 @@ func IsAdminNotifyEvent(e string) bool { return e == NotifyForeignNew || e == No
 
 // ValidNotifyEvent reports whether e is a known event type.
 func ValidNotifyEvent(e string) bool {
-	return e == NotifyNodeOffline || e == NotifyNodeBattery || e == NotifyNodeExternal || e == NotifyObserverOfflineOwn || IsAdminNotifyEvent(e)
+	return e == NotifyNodeOffline || e == NotifyNodeBattery || e == NotifyNodeExternal || e == NotifyObserverOfflineOwn ||
+		e == NotifyRepeaterClaimRequest || IsAdminNotifyEvent(e)
 }
 
 // NotifyPrefs is one user's notification preferences.
@@ -70,7 +79,8 @@ type NotifyPrefs struct {
 // notifications on, the node events chosen, no unsubscribe token yet.
 // NotifyPrefsFor stores these values when it creates the row.
 func DefaultNotifyPrefs(userID int64) NotifyPrefs {
-	return NotifyPrefs{UserID: userID, Enabled: true, Events: append([]string(nil), NodeNotifyEvents...)}
+	events := append(append([]string(nil), NodeNotifyEvents...), ClaimNotifyEvents...)
+	return NotifyPrefs{UserID: userID, Enabled: true, Events: canonicalEvents(events)}
 }
 
 // Has reports whether the user chose event.
@@ -111,7 +121,7 @@ func canonicalEvents(list []string) []string {
 		want[e] = true
 	}
 	out := []string{}
-	for _, group := range [][]string{NodeNotifyEvents, OptionalNodeNotifyEvents, OwnerNotifyEvents, AdminNotifyEvents} {
+	for _, group := range [][]string{NodeNotifyEvents, OptionalNodeNotifyEvents, OwnerNotifyEvents, ClaimNotifyEvents, AdminNotifyEvents} {
 		for _, e := range group {
 			if want[e] {
 				out = append(out, e)
@@ -398,11 +408,13 @@ func (s *Store) AllNotifyStates() ([]NotifyState, error) {
 // deleted since the caller read them are skipped instead of failing the
 // whole write on the foreign key.
 func (s *Store) WriteNotifyStates(list []NotifyState) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
+	return s.ApplyNotifyChanges(nil, list, NotifyOutbox{})
+}
+
+func writeNotifyStates(tx *sql.Tx, list []NotifyState) error {
+	if len(list) == 0 {
+		return nil
 	}
-	defer tx.Rollback()
 	stmt, err := tx.Prepare(`INSERT INTO notification_state (user_id, event, subject, state, changed_at)
 		SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM users WHERE id = ?)
 		ON CONFLICT (user_id, event, subject) DO UPDATE SET state = excluded.state, changed_at = excluded.changed_at`)
@@ -415,20 +427,19 @@ func (s *Store) WriteNotifyStates(list []NotifyState) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // DeleteNotifyStates deletes the rows of keys in one transaction; keys
 // without a row are ignored.
 func (s *Store) DeleteNotifyStates(keys []NotifyKey) error {
+	return s.ApplyNotifyChanges(keys, nil, NotifyOutbox{})
+}
+
+func deleteNotifyStates(tx *sql.Tx, keys []NotifyKey) error {
 	if len(keys) == 0 {
 		return nil
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	stmt, err := tx.Prepare(`DELETE FROM notification_state WHERE user_id = ? AND event = ? AND subject = ?`)
 	if err != nil {
 		return err
@@ -439,7 +450,7 @@ func (s *Store) DeleteNotifyStates(keys []NotifyKey) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // NotifyMailCounts counts notification mails sent at or after since: in

@@ -22,9 +22,9 @@ func setupScopeRegionServer(t *testing.T) (*Server, *mux.Router) {
 	t.Helper()
 	srv, router := setupScopeAuditServer(t)
 	for _, ddl := range []string{
-		`CREATE TABLE observers (id TEXT, name TEXT, iata TEXT)`,
+		`CREATE TABLE observers (idx INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT, iata TEXT)`,
 		`ALTER TABLE observations ADD COLUMN observer_idx INTEGER`,
-		`INSERT INTO observers (rowid, id, name, iata) VALUES (1, 'obs-sfo', 'San Francisco', 'SFO'), (2, 'obs-bru', 'Brussels', 'BRU')`,
+		`INSERT INTO observers (idx, id, name, iata) VALUES (1, 'obs-sfo', 'San Francisco', 'SFO'), (2, 'obs-bru', 'Brussels', 'BRU')`,
 	} {
 		if _, err := srv.db.conn.Exec(ddl); err != nil {
 			t.Fatal(err)
@@ -96,6 +96,41 @@ func TestScopeAudit_RegionCountsOnlyHopsHeardThere(t *testing.T) {
 	}
 }
 
+func TestScopeAudit_ForwardingExcludesObserverTX(t *testing.T) {
+	srv, _ := setupScopeRegionServer(t)
+	// SFO transmitted both packets. Only the #be packet was also heard in BRU.
+	seedHeard(t, srv, testFullPubkeyA[:4], scopeMatched("#be"), 1)
+	seedHeard(t, srv, testFullPubkeyB[:4], scopeMatched("#de"), 1)
+	mustExecDB(t, srv.db, `UPDATE observations SET direction = 'tx';
+		INSERT INTO observations (transmission_id, path_json, timestamp, observer_idx, direction)
+		SELECT o.transmission_id, o.path_json, o.timestamp, 2, 'rx'
+		FROM observations o JOIN transmissions t ON t.id = o.transmission_id
+		WHERE t.scope_name = '#be'`)
+	seedHeard(t, srv, testFullPubkeyA[:4], scopeMatched("#be"), 1) // legacy NULL direction
+
+	since := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	for _, tc := range []struct {
+		regions []string
+		wantBE  int
+	}{
+		{nil, 2},
+		{[]string{"SFO"}, 1},
+		{[]string{"BRU"}, 1},
+	} {
+		got, evidence, err := srv.store.ScopeAuditForwardingHeardIn(since, []string{testFullPubkeyA, testFullPubkeyB}, tc.regions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got[testFullPubkeyB] != nil || evidence["de"] != 0 {
+			t.Errorf("regions=%v: TX-only #de credited B or supplied scope evidence: B=%+v evidence=%v", tc.regions, got[testFullPubkeyB], evidence)
+		}
+		a := got[testFullPubkeyA]
+		if a == nil || a.scopes["be"] == nil || a.scopes["be"].Packets != int64(tc.wantBE) || evidence["be"] != tc.wantBE {
+			t.Errorf("regions=%v: want %d #be packets and matching evidence, got A=%+v evidence=%v", tc.regions, tc.wantBE, a, evidence)
+		}
+	}
+}
+
 func TestScopeTransport_RegionListsOnlyRepeatersHeardThere(t *testing.T) {
 	srv, router := setupScopeRegionServer(t)
 	seedRegionalForwarding(t, srv)
@@ -154,7 +189,7 @@ func TestScopeAudit_RegionWithNoObserversMatchesNothing(t *testing.T) {
 func TestScopeTransport_RegionOnV2Schema(t *testing.T) {
 	srv, router := setupScopeAuditServer(t)
 	for _, ddl := range []string{
-		`CREATE TABLE observers (id TEXT, name TEXT, iata TEXT)`,
+		`CREATE TABLE observers (idx INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT, iata TEXT)`,
 		`ALTER TABLE observations ADD COLUMN observer_id TEXT`,
 		`INSERT INTO observers (id, name, iata) VALUES ('obs-sfo', 'San Francisco', 'SFO'), ('obs-bru', 'Brussels', 'BRU')`,
 	} {

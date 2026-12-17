@@ -262,7 +262,7 @@ func (s *Server) handleNodeStatusHistory(w http.ResponseWriter, r *http.Request)
 	pubkey := mux.Vars(r)["pubkey"]
 	node, err := s.db.GetNodeByPubkey(pubkey)
 	if err != nil {
-		writeError(w, 500, err.Error())
+		writeInternalError(w, r, err)
 		return
 	}
 	if node == nil {
@@ -276,7 +276,7 @@ func (s *Server) handleNodeStatusHistory(w http.ResponseWriter, r *http.Request)
 	since := time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour).Format(time.RFC3339)
 	series, err := s.db.GetNeighborStatusHistory(pubkey, since)
 	if err != nil {
-		writeError(w, 500, err.Error())
+		writeInternalError(w, r, err)
 		return
 	}
 	if series == nil {

@@ -29,9 +29,9 @@ func benchReachDB(b *testing.B, nObs, matchEvery int, lowerHops bool) *DB {
 		b.Fatal(err)
 	}
 	schema := []string{
-		`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, hash TEXT, first_seen TEXT, payload_type INTEGER, from_pubkey TEXT)`,
-		`CREATE TABLE observers (id TEXT PRIMARY KEY, name TEXT, inactive INTEGER)`,
-		`CREATE TABLE observations (id INTEGER PRIMARY KEY, transmission_id INTEGER, observer_idx INTEGER, snr REAL, path_json TEXT, timestamp INTEGER)`,
+		`CREATE TABLE transmissions (id INTEGER PRIMARY KEY, hash TEXT, first_seen TEXT, payload_type INTEGER, from_pubkey TEXT, route_type INTEGER DEFAULT 1)`,
+		`CREATE TABLE observers (idx INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, name TEXT, inactive INTEGER)`,
+		`CREATE TABLE observations (id INTEGER PRIMARY KEY, transmission_id INTEGER, observer_idx INTEGER, direction TEXT, snr REAL, rssi REAL, path_json TEXT, timestamp INTEGER)`,
 		`CREATE INDEX idx_obs_ts ON observations(timestamp)`,
 	}
 	for _, s := range schema {
@@ -77,7 +77,7 @@ func BenchmarkNodeReachScan(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				rows, _ := srv.scanReachRows(context.Background(), tokens, 0)
+				rows, _, _ := srv.scanReachRows(context.Background(), tokens, 0)
 				if len(rows) == 0 {
 					b.Fatal("expected rows")
 				}
@@ -95,7 +95,7 @@ func BenchmarkNodeReachScanMixed(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		rows, _ := srv.scanReachRows(context.Background(), tokens, 0)
+		rows, _, _ := srv.scanReachRows(context.Background(), tokens, 0)
 		if len(rows) == 0 {
 			b.Fatal("expected rows")
 		}
@@ -113,7 +113,7 @@ func BenchmarkNodeReachScanLowerCase(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		rows, _ := srv.scanReachRows(context.Background(), tokens, 0)
+		rows, _, _ := srv.scanReachRows(context.Background(), tokens, 0)
 		if len(rows) == 0 {
 			b.Fatal("expected rows")
 		}
@@ -127,7 +127,7 @@ func BenchmarkNodeReachAttribute(b *testing.B) {
 	tokens := map[string]bool{"01FA": true}
 	db := benchReachDB(b, 100000, 1, false)
 	srv := &Server{db: db}
-	rows, _ := srv.scanReachRows(context.Background(), tokens, 0)
+	rows, _, _ := srv.scanReachRows(context.Background(), tokens, 0)
 	if len(rows) == 0 {
 		b.Fatal("expected rows")
 	}
@@ -160,12 +160,12 @@ func TestScanReachRows_ErrorReturn(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	// PREFLIGHT: async=true reason="test-only in-memory scratch schema, immediately closed"
-	if _, err := conn.Exec(`CREATE TABLE observations (id INTEGER); CREATE TABLE transmissions (id INTEGER); CREATE TABLE observers (rowid INTEGER, id TEXT, inactive INTEGER)`); err != nil {
+	if _, err := conn.Exec(`CREATE TABLE observations (id INTEGER); CREATE TABLE transmissions (id INTEGER); CREATE TABLE observers (idx INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, inactive INTEGER)`); err != nil {
 		t.Fatalf("schema: %v", err)
 	}
 	conn.Close() // force QueryContext to fail
 	srv := &Server{db: &DB{conn: conn}}
-	rows, err := srv.scanReachRows(context.Background(), map[string]bool{"01FA": true}, 0)
+	rows, _, err := srv.scanReachRows(context.Background(), map[string]bool{"01FA": true}, 0)
 	if err == nil {
 		t.Fatalf("expected error from closed DB, got nil (rows=%d)", len(rows))
 	}

@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"hash/fnv"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -44,22 +45,29 @@ func (s *PacketStore) addToResolvedPubkeyIndex(txID int, resolvedPubkeys []strin
 		}
 		seen[h] = true
 
-		// Cross-call dedup: check if (h, txID) already exists in forward index.
-		existing := s.resolvedPubkeyIndex[h]
-		alreadyPresent := false
-		for _, id := range existing {
-			if id == txID {
-				alreadyPresent = true
-				break
-			}
-		}
-		if alreadyPresent {
+		// Cross-call dedup: is (h, txID) already indexed? Checked on the
+		// tx's short reverse list, not h's forward list (see txHasResolvedHash).
+		if s.txHasResolvedHash(txID, h) {
 			continue
 		}
 
-		s.resolvedPubkeyIndex[h] = append(existing, txID)
+		s.resolvedPubkeyIndex[h] = append(s.resolvedPubkeyIndex[h], txID)
 		s.resolvedPubkeyReverse[txID] = append(s.resolvedPubkeyReverse[txID], h)
 	}
+}
+
+// txHasResolvedHash reports whether (h, txID) is in the index. It reads the
+// tx's own reverse list (a handful of hashes, one per resolved hop) rather
+// than h's forward list, which for a busy repeater holds most txIDs in the
+// store. The two maps are only written together (add/remove below), so the
+// answers are the same. Must be called under s.mu (read or write).
+func (s *PacketStore) txHasResolvedHash(txID int, h uint64) bool {
+	for _, x := range s.resolvedPubkeyReverse[txID] {
+		if x == h {
+			return true
+		}
+	}
+	return false
 }
 
 // removeFromResolvedPubkeyIndex removes all index entries for a txID using the reverse map.
@@ -131,21 +139,14 @@ func (s *PacketStore) nodeInResolvedPathViaIndex(tx *StoreTx, targetPK string) b
 		return true
 	}
 
-	h := resolvedPubkeyHash(targetPK)
-	txIDs := s.resolvedPubkeyIndex[h]
-
-	// Check if this tx's ID is in the candidate list
-	for _, id := range txIDs {
-		if id == tx.ID {
-			// Found in index. Collision-safety: verify with SQL.
-			if s.db != nil && s.db.conn != nil {
-				return s.confirmResolvedPathContains(tx.ID, targetPK)
-			}
-			return true // no DB, trust the index
-		}
+	if !s.txHasResolvedHash(tx.ID, resolvedPubkeyHash(targetPK)) {
+		return false
 	}
-
-	return false
+	// Found in index. Collision-safety: verify with SQL.
+	if s.db != nil && s.db.conn != nil {
+		return s.confirmResolvedPathContains(tx.ID, targetPK)
+	}
+	return true // no DB, trust the index
 }
 
 // confirmResolvedPathContains verifies an exact pubkey match in resolved_path
@@ -168,8 +169,71 @@ func (s *PacketStore) confirmResolvedPathContains(txID int, pubkey string) bool 
 	return count > 0
 }
 
-// resolvedPathBatchSize bounds the IN list of loadCanonicalResolvedPaths.
+// resolvedPathBatchSize bounds the IN lists for resolved path queries.
 const resolvedPathBatchSize = 500
+
+// readObservationPathBatch visits stored, non-NULL rows from one chunk.
+// A malformed value decodes to nil, as in fetchResolvedPathForObs. Neither
+// the store lock nor the LRU lock may be held while querying SQLite.
+func (s *PacketStore) readObservationPathBatch(ids []int, visit func(int, []*string)) error {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	s.beforeCacheLoad("resolvedPathBatch")
+	rows, err := s.db.conn.Query(`SELECT id, resolved_path FROM observations WHERE id IN (?`+
+		strings.Repeat(",?", len(ids)-1)+`)`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int
+		var raw sql.NullString
+		if rows.Scan(&id, &raw) == nil && raw.Valid {
+			visit(id, unmarshalResolvedPath(raw.String))
+		}
+	}
+	return rows.Err()
+}
+
+func (s *PacketStore) cachedObservationPath(id int) ([]*string, bool) {
+	s.lruMu.RLock()
+	rp, ok := s.apiResolvedPathLRU[id]
+	s.lruMu.RUnlock()
+	return rp, ok
+}
+
+// applyObservationPathMisses reads the exact reports selected for observer
+// analytics (#2675). Unlike a canonical path, a missing path must never
+// fall back to a sibling observation of the same transmission.
+func (s *PacketStore) applyObservationPathMisses(jobs []rpJob) {
+	for chunk := range slices.Chunk(jobs, resolvedPathBatchSize) {
+		ids := make([]int, len(chunk))
+		for i, job := range chunk {
+			ids[i] = job.obsID
+		}
+		paths := make(map[int][]*string, len(chunk))
+		err := s.readObservationPathBatch(ids, func(id int, rp []*string) { paths[id] = rp })
+		if err != nil {
+			s.applyResolvedPaths(chunk)
+			continue
+		}
+		// Insert in report order. Missing rows and SQL NULL may resolve later.
+		s.lruMu.Lock()
+		for _, id := range ids {
+			if rp, ok := paths[id]; ok {
+				s.lruPut(id, rp)
+			}
+		}
+		s.lruMu.Unlock()
+		for _, job := range chunk {
+			if rp := paths[job.obsID]; rp != nil {
+				job.m["resolved_path"] = rp
+			}
+		}
+	}
+}
 
 // loadCanonicalResolvedPaths returns, per transmission in snapshots, the
 // resolved path bestResolvedPath returns, without bestResolvedPath's one or
@@ -216,13 +280,11 @@ func (s *PacketStore) loadCanonicalResolvedPaths(snapshots map[int][]rpObs) map[
 	sort.Ints(ids)
 	for start := 0; start < len(ids); start += resolvedPathBatchSize {
 		chunk := ids[start:min(start+resolvedPathBatchSize, len(ids))]
-		args := make([]interface{}, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
-		}
-		s.beforeCacheLoad("resolvedPathBatch")
-		rows, err := s.db.conn.Query(`SELECT id, resolved_path FROM observations WHERE id IN (?`+
-			strings.Repeat(",?", len(chunk)-1)+`)`, args...)
+		err := s.readObservationPathBatch(chunk, func(id int, rp []*string) {
+			if rp != nil {
+				out[longestTx[id]] = rp
+			}
+		})
 		if err != nil {
 			for _, id := range chunk {
 				txID := longestTx[id]
@@ -232,17 +294,6 @@ func (s *PacketStore) loadCanonicalResolvedPaths(snapshots map[int][]rpObs) map[
 			}
 			continue
 		}
-		for rows.Next() {
-			var obsID int
-			var raw sql.NullString
-			if rows.Scan(&obsID, &raw) != nil || !raw.Valid {
-				continue
-			}
-			if rp := unmarshalResolvedPath(raw.String); rp != nil {
-				out[longestTx[obsID]] = rp
-			}
-		}
-		rows.Close()
 		for _, id := range chunk {
 			if _, ok := out[longestTx[id]]; !ok {
 				fallback = append(fallback, longestTx[id])
@@ -359,15 +410,9 @@ func (s *PacketStore) fetchResolvedPathForObs(obsID int) []*string {
 		return nil
 	}
 
-	// Check LRU cache first
-	s.lruMu.RLock()
-	if s.apiResolvedPathLRU != nil {
-		if entry, ok := s.apiResolvedPathLRU[obsID]; ok {
-			s.lruMu.RUnlock()
-			return entry
-		}
+	if entry, ok := s.cachedObservationPath(obsID); ok {
+		return entry
 	}
-	s.lruMu.RUnlock()
 
 	s.beforeCacheLoad("resolvedPath")
 	var rpJSON sql.NullString
@@ -534,75 +579,6 @@ func (s *PacketStore) lruDelete(obsID int) {
 	}
 	delete(s.apiResolvedPathLRU, obsID)
 	// Don't scan lruOrder — eviction handles stale entries naturally.
-}
-
-// resolvedPubkeysForEvictionBatch fetches resolved pubkeys for multiple txIDs
-// from SQL in a single batched query. Returns a map from txID to unique pubkeys.
-// MUST be called WITHOUT holding s.mu — this is the whole point of the batch approach.
-// Chunks queries to stay under SQLite's 500-parameter limit.
-func (s *PacketStore) resolvedPubkeysForEvictionBatch(txIDs []int) map[int][]string {
-	result := make(map[int][]string, len(txIDs))
-	if len(txIDs) == 0 || s.db == nil || s.db.conn == nil {
-		return result
-	}
-
-	const chunkSize = 499 // SQLite SQLITE_MAX_VARIABLE_NUMBER default is 999; stay well under
-	for start := 0; start < len(txIDs); start += chunkSize {
-		end := start + chunkSize
-		if end > len(txIDs) {
-			end = len(txIDs)
-		}
-		chunk := txIDs[start:end]
-
-		// Build query with placeholders
-		placeholders := make([]byte, 0, len(chunk)*2)
-		args := make([]interface{}, len(chunk))
-		for i, id := range chunk {
-			if i > 0 {
-				placeholders = append(placeholders, ',')
-			}
-			placeholders = append(placeholders, '?')
-			args[i] = id
-		}
-
-		query := "SELECT transmission_id, resolved_path FROM observations WHERE transmission_id IN (" +
-			string(placeholders) + ") AND resolved_path IS NOT NULL"
-
-		rows, err := s.db.conn.Query(query, args...)
-		if err != nil {
-			continue
-		}
-
-		var txID int
-		var rpJSON sql.NullString
-		for rows.Next() {
-			if err := rows.Scan(&txID, &rpJSON); err != nil {
-				continue
-			}
-			if !rpJSON.Valid || rpJSON.String == "" {
-				continue
-			}
-			// De-duplicate as we go: a packet has a handful of keys, so a
-			// scan of its list is cheaper than a map per packet.
-			pks := result[txID]
-			for _, pk := range resolvedPubkeysFromJSON(rpJSON.String) {
-				dup := false
-				for _, have := range pks {
-					if have == pk {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					pks = append(pks, pk)
-				}
-			}
-			result[txID] = pks
-		}
-		rows.Close()
-	}
-
-	return result
 }
 
 // initResolvedPathIndex initializes the resolved path index data structures.

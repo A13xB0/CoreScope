@@ -12,7 +12,7 @@ func TestExtractFromNodeLeavesPayloadsWithoutOriginUndecoded(t *testing.T) {
 	if got := extractFromNode(tx); got != "" {
 		t.Errorf("extractFromNode = %q, want empty", got)
 	}
-	if tx.parsedDecoded != nil {
+	if tx.decodedCache.Load() != nil {
 		t.Error("a payload with no origin field was decoded and cached")
 	}
 

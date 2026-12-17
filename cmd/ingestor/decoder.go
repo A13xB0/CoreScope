@@ -468,7 +468,7 @@ func countNonPrintable(s string) int {
 // HMAC-SHA256 MAC verification followed by AES-128-ECB decryption.
 func decryptChannelMessage(ciphertextHex, macHex, channelKeyHex string) (*channelDecryptResult, error) {
 	channelKey, err := hex.DecodeString(channelKeyHex)
-	if err != nil || len(channelKey) != 16 {
+	if err != nil || (len(channelKey) != 16 && len(channelKey) != 32) {
 		return nil, fmt.Errorf("invalid channel key")
 	}
 
@@ -482,7 +482,9 @@ func decryptChannelMessage(ciphertextHex, macHex, channelKeyHex string) (*channe
 		return nil, fmt.Errorf("invalid ciphertext")
 	}
 
-	// 32-byte channel secret: 16-byte key + 16 zero bytes
+	// The MAC is keyed with the 32-byte channel secret: a 16-byte key is
+	// zero-padded, a 32-byte secret is used whole. AES-128 uses the first 16
+	// bytes either way (firmware Utils::MACThenDecrypt, CIPHER_KEY_SIZE).
 	channelSecret := make([]byte, 32)
 	copy(channelSecret, channelKey)
 
@@ -498,7 +500,7 @@ func decryptChannelMessage(ciphertextHex, macHex, channelKeyHex string) (*channe
 	if len(ciphertext)%aes.BlockSize != 0 {
 		return nil, fmt.Errorf("ciphertext not aligned to AES block size")
 	}
-	block, err := aes.NewCipher(channelKey)
+	block, err := aes.NewCipher(channelKey[:16])
 	if err != nil {
 		return nil, fmt.Errorf("AES cipher: %w", err)
 	}
@@ -558,6 +560,16 @@ func normalizeChannelName(name string) string {
 	return name
 }
 
+// channelKeyFitsHash reports whether key can have sent a packet carrying
+// channel hash byte hash. The firmware only tries channels whose hash byte
+// matches (BaseChatMesh::searchChannelsByHash) before the 2-byte MAC check;
+// trying every key lets a wrong one pass the MAC about once in 65,536 tries
+// and name the wrong channel. A key the hash cannot be computed for is tried.
+func channelKeyFitsHash(keyHex string, hash byte) bool {
+	hb, ok := channelKeyHashByte(keyHex)
+	return !ok || hb == hash
+}
+
 func decodeGrpTxt(buf []byte, channelKeys map[string]string) Payload {
 	if len(buf) < 3 {
 		return Payload{Type: "GRP_TXT", Error: "too short", RawHex: hex.EncodeToString(buf)}
@@ -572,6 +584,9 @@ func decodeGrpTxt(buf []byte, channelKeys map[string]string) Payload {
 	// Match Node.js: only attempt decryption if encrypted data >= 5 bytes (10 hex chars)
 	if hasKeys && len(encryptedData) >= 10 {
 		for name, key := range channelKeys {
+			if !channelKeyFitsHash(key, buf[0]) {
+				continue
+			}
 			result, err := decryptChannelMessage(encryptedData, mac, key)
 			if err != nil {
 				continue
@@ -628,6 +643,9 @@ func decodeGrpData(buf []byte, channelKeys map[string]string) Payload {
 	hasKeys := len(channelKeys) > 0
 	if hasKeys && len(encryptedData) >= 10 {
 		for name, key := range channelKeys {
+			if !channelKeyFitsHash(key, buf[0]) {
+				continue
+			}
 			plain, err := decryptChannelBlock(encryptedData, mac, key)
 			if err != nil {
 				continue
@@ -823,7 +841,7 @@ func decodeRawCustom(buf []byte) Payload {
 // parsing). See firmware/src/helpers/BaseChatMesh.cpp:376-391.
 func decryptChannelBlock(ciphertextHex, macHex, channelKeyHex string) ([]byte, error) {
 	channelKey, err := hex.DecodeString(channelKeyHex)
-	if err != nil || len(channelKey) != 16 {
+	if err != nil || (len(channelKey) != 16 && len(channelKey) != 32) {
 		return nil, fmt.Errorf("invalid channel key")
 	}
 	macBytes, err := hex.DecodeString(macHex)
@@ -845,7 +863,7 @@ func decryptChannelBlock(ciphertextHex, macHex, channelKeyHex string) ([]byte, e
 	if len(ciphertext)%aes.BlockSize != 0 {
 		return nil, fmt.Errorf("ciphertext not aligned to AES block size")
 	}
-	block, err := aes.NewCipher(channelKey)
+	block, err := aes.NewCipher(channelKey[:16])
 	if err != nil {
 		return nil, err
 	}

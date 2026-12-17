@@ -170,6 +170,177 @@ var migrations = [][]string{
 		`ALTER TABLE observer_bindings ADD COLUMN confirmed_at INTEGER`,
 		`UPDATE observer_bindings SET confirmed_at = bound_at WHERE bound_by = 'auto'`,
 	},
+	// v9: repeater claims and community-maintained repeater details.
+	{
+		`CREATE TABLE repeater_claims (
+			pubkey TEXT NOT NULL,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			claimed_at INTEGER NOT NULL,
+			PRIMARY KEY (pubkey, user_id)
+		)`,
+		`CREATE INDEX repeater_claims_user ON repeater_claims(user_id)`,
+		`CREATE TABLE repeater_info (
+			pubkey TEXT PRIMARY KEY,
+			height_m REAL,
+			gain_dbi REAL NOT NULL DEFAULT 0,
+			status TEXT CHECK (status IN ('active','maintenance','decommissioned')),
+			power TEXT CHECK (power IN ('mains','battery','solar')),
+			notes TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL,
+			updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL
+		)`,
+	},
+	// v10: a repeater_info revision for conditional edits. It counts saves
+	// from 1; a repeater without a row is at revision 0, so the rows that
+	// exist start at 1.
+	{
+		`ALTER TABLE repeater_info ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`,
+		`UPDATE repeater_info SET revision = 1`,
+	},
+	// v11: push relay bindings, pending link intents, and durable outbox.
+	{
+		`CREATE TABLE notification_push_bindings (
+			analyzer_id TEXT NOT NULL,
+			installation_id TEXT NOT NULL,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			binding_id TEXT NOT NULL,
+			proof_hash TEXT NOT NULL,
+			subscription_id TEXT NOT NULL,
+			expires_at INTEGER NOT NULL,
+			PRIMARY KEY (analyzer_id, installation_id),
+			UNIQUE (analyzer_id, subscription_id)
+		)`,
+		`CREATE INDEX notification_push_bindings_user ON notification_push_bindings(user_id, analyzer_id)`,
+		`CREATE INDEX notification_push_bindings_expiry ON notification_push_bindings(expires_at)`,
+		`CREATE TABLE notification_push_intents (
+			analyzer_id TEXT NOT NULL,
+			installation_id TEXT NOT NULL,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			binding_id TEXT NOT NULL,
+			proof_hash TEXT NOT NULL,
+			expires_at INTEGER NOT NULL,
+			PRIMARY KEY (analyzer_id, installation_id, user_id)
+		)`,
+		`CREATE INDEX notification_push_intents_user ON notification_push_intents(user_id, analyzer_id)`,
+		`CREATE INDEX notification_push_intents_expiry ON notification_push_intents(expires_at)`,
+		`CREATE TABLE notification_push_jobs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			analyzer_id TEXT NOT NULL,
+			operation TEXT NOT NULL CHECK (operation IN ('deliver','revoke')),
+			subscription_id TEXT NOT NULL,
+			user_id INTEGER NOT NULL DEFAULT 0,
+			event_id TEXT NOT NULL DEFAULT '',
+			event TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL DEFAULT '',
+			node_pubkey TEXT NOT NULL DEFAULT '',
+			occurred_at INTEGER NOT NULL DEFAULT 0,
+			expires_at INTEGER NOT NULL,
+			next_at INTEGER NOT NULL DEFAULT 0,
+			attempts INTEGER NOT NULL DEFAULT 0,
+			node_name TEXT NOT NULL DEFAULT '',
+			UNIQUE (analyzer_id, subscription_id, event_id)
+		)`,
+		`CREATE INDEX notification_push_jobs_due ON notification_push_jobs(analyzer_id, next_at, id)`,
+		`CREATE INDEX notification_push_jobs_expiry ON notification_push_jobs(expires_at)`,
+		`CREATE INDEX notification_push_jobs_watch ON notification_push_jobs(user_id, node_pubkey, event)`,
+		`CREATE TRIGGER notification_push_bindings_revoke AFTER DELETE ON notification_push_bindings BEGIN
+			DELETE FROM notification_push_jobs
+				WHERE analyzer_id = OLD.analyzer_id AND subscription_id = OLD.subscription_id AND operation = 'deliver';
+			INSERT OR IGNORE INTO notification_push_jobs (analyzer_id, operation, subscription_id, expires_at)
+				VALUES (OLD.analyzer_id, 'revoke', OLD.subscription_id, OLD.expires_at);
+		END`,
+		`CREATE TRIGGER notification_push_watch_removed AFTER DELETE ON notification_watches BEGIN
+			DELETE FROM notification_push_jobs WHERE user_id = OLD.user_id AND node_pubkey = OLD.pubkey;
+		END`,
+		`CREATE TRIGGER notification_push_events_changed AFTER UPDATE OF events ON notification_prefs BEGIN
+			DELETE FROM notification_push_jobs WHERE user_id = OLD.user_id
+				AND instr(',' || NEW.events || ',', ',' || event || ',') = 0;
+		END`,
+	},
+	// v12: Pushover, a per-user destination: the user's key, a queue of
+	// rendered messages, and a log of sends for the monthly cap and the
+	// per-user daily limit. A deleted user's sends still count toward the cap.
+	{
+		`CREATE TABLE notification_pushover (
+			user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+			user_key TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			validated_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		)`,
+		`CREATE TABLE notification_pushover_jobs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			title TEXT NOT NULL,
+			message TEXT NOT NULL,
+			url TEXT NOT NULL DEFAULT '',
+			url_title TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			expires_at INTEGER NOT NULL,
+			next_at INTEGER NOT NULL DEFAULT 0,
+			attempts INTEGER NOT NULL DEFAULT 0
+		)`,
+		`CREATE INDEX notification_pushover_jobs_due ON notification_pushover_jobs(next_at, id)`,
+		`CREATE INDEX notification_pushover_jobs_user ON notification_pushover_jobs(user_id)`,
+		`CREATE TABLE notification_pushover_sent (
+			user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+			sent_at INTEGER NOT NULL
+		)`,
+		`CREATE INDEX notification_pushover_sent_at ON notification_pushover_sent(sent_at)`,
+		`CREATE INDEX notification_pushover_sent_user ON notification_pushover_sent(user_id, sent_at)`,
+		`CREATE TRIGGER notification_pushover_changed AFTER UPDATE OF enabled, user_key ON notification_pushover
+			WHEN NEW.enabled = 0 OR NEW.user_key != OLD.user_key BEGIN
+			DELETE FROM notification_pushover_jobs WHERE user_id = OLD.user_id;
+		END`,
+		`CREATE TRIGGER notification_pushover_removed AFTER DELETE ON notification_pushover BEGIN
+			DELETE FROM notification_pushover_jobs WHERE user_id = OLD.user_id;
+		END`,
+	},
+	// v13: requests to join a claimed repeater's claimers, for the
+	// claimers and admin approval policies (#2537). A row is pending while
+	// declined_at is NULL; a declined row stays for the re-request cooldown.
+	{
+		`CREATE TABLE repeater_claim_requests (
+			pubkey TEXT NOT NULL,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			requested_at INTEGER NOT NULL,
+			declined_at INTEGER,
+			declined_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+			PRIMARY KEY (pubkey, user_id)
+		)`,
+		`CREATE INDEX repeater_claim_requests_user ON repeater_claim_requests(user_id)`,
+	},
+	// v14: the repeater.claim_request mail is chosen by default, so existing
+	// preferences get it too (#2537), except where notifications are on with
+	// every event turned off: that user chose no mails. Users can turn it off
+	// like any event. claim_request_mails remembers when a requester's request
+	// for a repeater was last mailed, so withdrawing and asking again does not
+	// mail the reviewers again within a day.
+	{
+		`UPDATE notification_prefs SET events = CASE WHEN events = '' THEN 'repeater.claim_request'
+			ELSE events || ',repeater.claim_request' END
+			WHERE instr(',' || events || ',', ',repeater.claim_request,') = 0
+			AND NOT (enabled = 1 AND events = '')`,
+		`CREATE TABLE claim_request_mails (
+			pubkey TEXT NOT NULL,
+			requester_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			mailed_at INTEGER NOT NULL,
+			PRIMARY KEY (pubkey, requester_user_id)
+		)`,
+	},
+	// v15: a log of finished push deliveries (one per device), kept about 32
+	// days, so admins see how many the relay took and how many were dropped.
+	// It holds no user, device or node. The index leads with the time for the
+	// prune and covers the admin summary, which reads one analyzer's rows in
+	// a time window.
+	{
+		`CREATE TABLE notification_push_sent (
+			analyzer_id TEXT NOT NULL,
+			sent_at INTEGER NOT NULL,
+			delivered INTEGER NOT NULL
+		)`,
+		`CREATE INDEX notification_push_sent_at ON notification_push_sent(sent_at, analyzer_id, delivered)`,
+	},
 }
 
 func (s *Store) migrate() error {
