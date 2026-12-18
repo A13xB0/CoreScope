@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ type authService struct {
 	ipr  *wsLimiter // only its clientIP rule is used
 
 	login       *rateLimiter
+	oidc        *oidcService // nil unless userManagement.oidc
 	signup      *rateLimiter // register, forgot, self-service resend
 	hook        *rateLimiter
 	settingsPut *rateLimiter // PUT /api/account/settings, per user
@@ -127,6 +129,15 @@ func (s *Server) initUserManagement(measurementDBPath string) error {
 		m = mailer.NewBrevo(set.brevoAPIKey, set.fromEmail, set.fromName)
 	}
 	s.auth = newAuthService(set, st, m)
+	if set.oidc != nil {
+		if set.baseURL == nil {
+			return errors.New("userManagement.oidc needs userManagement.publicBaseUrl")
+		}
+		if err := st.EnsureExternalLogins(); err != nil {
+			return err
+		}
+		s.auth.oidc = newOIDCService(set.oidc, set.baseURL.String())
+	}
 	s.auth.restoreAndPrunePushState(s.cfg.UserManagement.Notifications)
 	s.auth.restoreRelayLifecycle()
 	s.auth.logStartup()

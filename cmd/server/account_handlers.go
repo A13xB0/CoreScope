@@ -200,7 +200,16 @@ func (s *Server) handleAccountSessionDelete(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request, u *users.User, _ *users.Session) {
 	a := s.auth
 	var req passwordConfirmRequest
-	if !decodeJSON(w, r, &req) || !checkCurrentPassword(w, u, req.CurrentPassword) {
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if u.PasswordHash == "" {
+		// Made by OIDC sign-in: no password, so the typed word confirms it.
+		if req.Confirm != "DELETE" {
+			writeError(w, http.StatusForbidden, "type DELETE to confirm")
+			return
+		}
+	} else if !checkCurrentPassword(w, u, req.CurrentPassword) {
 		return
 	}
 	if u.Role == users.RoleAdmin {
