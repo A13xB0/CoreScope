@@ -136,7 +136,7 @@
         box('<h3>Profile</h3>', '<form id="profileForm" class="account-form" novalidate>' +
           field('profName', 'Display name', 'text', 'nickname', ' minlength="2" maxlength="32"') +
           submitBtn('Save') + msgBox('profMsg') + '</form>') +
-        (u.noPassword ? box('<h3>Sign-in</h3>', '<p class="account-hint">You sign in with ' + escapeHtml((oidc() || { name: 'your provider' }).name) + '. Change your name, address or password there.</p>') : box('<h3>Password</h3>', '<form id="pwForm" class="account-form" novalidate>' +
+        (u.noPassword ? box('<h3>Sign-in</h3>', '<p class="account-hint">You sign in with ' + escapeHtml((oidc() || { name: 'your provider' }).name) + '. Change your email address or password there.</p>') : box('<h3>Password</h3>', '<form id="pwForm" class="account-form" novalidate>' +
           field('pwCurrent', 'Current password', 'password', 'current-password') +
           field('pwNew', 'New password', 'password', 'new-password', ' minlength="10" maxlength="128"') +
           submitBtn('Change password') + msgBox('pwMsg') + '</form>') +
