@@ -136,14 +136,14 @@
         box('<h3>Profile</h3>', '<form id="profileForm" class="account-form" novalidate>' +
           field('profName', 'Display name', 'text', 'nickname', ' minlength="2" maxlength="32"') +
           submitBtn('Save') + msgBox('profMsg') + '</form>') +
-        box('<h3>Password</h3>', '<form id="pwForm" class="account-form" novalidate>' +
+        (u.noPassword ? box('<h3>Sign-in</h3>', '<p class="account-hint">You sign in with ' + escapeHtml((oidc() || { name: 'your provider' }).name) + '. Change your email address or password there.</p>') : box('<h3>Password</h3>', '<form id="pwForm" class="account-form" novalidate>' +
           field('pwCurrent', 'Current password', 'password', 'current-password') +
           field('pwNew', 'New password', 'password', 'new-password', ' minlength="10" maxlength="128"') +
           submitBtn('Change password') + msgBox('pwMsg') + '</form>') +
         box('<h3>Email address</h3>', '<form id="emailForm" class="account-form" novalidate>' +
           field('emailNew', 'New address', 'email', 'email') +
           field('emailPw', 'Current password', 'password', 'current-password') +
-          submitBtn('Change address') + msgBox('emailMsg') + '</form>'),
+          submitBtn('Change address') + msgBox('emailMsg') + '</form>')),
       devices:
         box('<h3>Devices</h3>', '<ul class="account-sessions" id="sessList"></ul>' + msgBox('sessMsg')) +
         box('<h3 id="companions">Companions</h3>', '<ul class="account-sessions" id="compList"></ul>' + msgBox('compMsg')),
@@ -165,7 +165,7 @@
           '<div class="account-actions"><a class="account-btn account-btn-secondary" id="accountExport" href="' + escapeHtml(CSApi.url('/api/account/export')) + '" download>Download my data</a></div>') +
         box('<h3>Delete account</h3>', '<form id="delForm" class="account-form" novalidate>' +
           '<p class="account-hint">This removes your account permanently. Server backups can still hold a copy for a few days until they rotate out.</p>' +
-          field('delPw', 'Current password', 'password', 'current-password') +
+          (u.noPassword ? field('delPw', 'Type DELETE to confirm', 'text', 'off') : field('delPw', 'Current password', 'password', 'current-password')) +
           submitBtn('Delete my account', true) + msgBox('delMsg') + '</form>', 'account-group-danger')
     };
     var tabs = visibleTabs();
@@ -329,6 +329,15 @@
       '" aria-label="Withdraw request for ' + escapeHtml(name) + '">Withdraw</button></li>';
   }
 
+  // Sign-in through the instance's OpenID Connect provider (userManagement.oidc).
+  function oidc() { return (window.MC_USER_MGMT && window.MC_USER_MGMT.oidc) || null; }
+  function oidcButton(ret) {
+    var o = oidc();
+    return o ? '<div class="account-actions"><a class="account-btn account-btn-primary" id="oidcSignIn" href="' +
+      escapeHtml(CSApi.url('/api/auth/oidc/start?return=' + encodeURIComponent('/' + (ret || '#/account')))) + '">Sign in with ' + escapeHtml(o.name) + '</a></div>' : '';
+  }
+  var OIDC_FAIL = { cancelled: 'Sign-in was cancelled.', expired: 'That sign-in took too long. Try again.', email: 'Your account there needs a confirmed email address.',
+    taken: 'This address already belongs to an account linked to someone else. Ask an admin.', disabled: 'This account is disabled.', failed: 'Sign-in did not go through. Try again.' };
   function observerLoginsOn() { return !!(window.MC_USER_MGMT && window.MC_USER_MGMT.observerLogins); }
 
   // The observer MQTT login section. No API returns the password, so none is
@@ -404,7 +413,14 @@
 
   var views = {
     login: function (app) {
-      app.innerHTML = shell('Log in',
+      var o = oidc();
+      if (o && o.only) {
+        app.innerHTML = shell('Log in', '<p class="account-hint">Accounts here use ' + escapeHtml(o.name) + '. New? You can make one there.</p>' + oidcButton() + msgBox());
+        var why = query().get('signin');
+        if (why) CSAuth.say('accountMsg', OIDC_FAIL[why] || OIDC_FAIL.failed, false);
+        return;
+      }
+      app.innerHTML = shell('Log in', oidcButton() + (o ? '<p class="account-hint">Or with a password for this site:</p>' : '') +
         '<form id="loginForm" class="account-form" novalidate>' +
         field('loginEmail', 'Email', 'email', 'username') +
         field('loginPassword', 'Password', 'password', 'current-password') +
@@ -412,6 +428,7 @@
         '<p class="account-links"><a href="#/account/forgot">Forgot password?</a> · <a href="#/account/register">Create an account</a></p>');
       var pushover = window.CSNotify && window.CSNotify.pushoverOutcome();
       if (pushover) CSAuth.say('accountMsg', pushover[0], pushover[1]);
+      if (query().get('signin')) CSAuth.say('accountMsg', OIDC_FAIL[query().get('signin')] || OIDC_FAIL.failed, false);
       onSubmit('loginForm', function () {
         return CSAuth.request('POST', '/api/auth/login', { email: val('loginEmail'), password: val('loginPassword') }).then(function (r) {
           if (!r.ok) { CSAuth.say('accountMsg', CSAuth.errText(r), false); return; }
@@ -422,6 +439,7 @@
     },
 
     register: function (app) {
+      if (oidc() && oidc().only) { location.hash = '#/account/login'; return; }
       app.innerHTML = shell('Create an account',
         '<form id="registerForm" class="account-form" novalidate>' +
         field('regEmail', 'Email', 'email', 'email') +
@@ -656,7 +674,7 @@
       }, 'emailMsg');
       onSubmit('delForm', function () {
         if (!confirm('Delete your account permanently?')) return;
-        return CSAuth.request('DELETE', '/api/account', { currentPassword: val('delPw') }).then(function (r) {
+        return CSAuth.request('DELETE', '/api/account', (CSAuth.user() || {}).noPassword ? { confirm: val('delPw') } : { currentPassword: val('delPw') }).then(function (r) {
           if (!r.ok) { CSAuth.say('delMsg', CSAuth.errText(r), false); return; }
           CSAuth.setUser(null);
           CSAuth.notify('Your account was deleted.');

@@ -32,6 +32,21 @@ type UserManagementConfig struct {
 	// already has claimers: "open" (default, nobody: the claim lands at
 	// once), "claimers" (its claimers or an admin) or "admin" (an admin).
 	RepeaterClaimApproval string `json:"repeaterClaimApproval,omitempty"`
+	// OIDC adds "Sign in with <name>" through an OpenID Connect provider.
+	OIDC *OIDCConfig `json:"oidc,omitempty"`
+}
+
+// OIDCConfig is userManagement.oidc: sign-in through an OpenID Connect
+// provider (authorization code flow with PKCE, a confidential client).
+// The client secret may instead come from CORESCOPE_OIDC_CLIENT_SECRET.
+type OIDCConfig struct {
+	Issuer       string `json:"issuer"`
+	ClientID     string `json:"clientId"`
+	ClientSecret string `json:"clientSecret,omitempty"`
+	// Name is the button's provider name ("Sign in with <Name>").
+	Name string `json:"name,omitempty"`
+	// Only hides the email and password forms: accounts come from the provider.
+	Only bool `json:"only,omitempty"`
 }
 
 // Repeater claim approval policies (userManagement.repeaterClaimApproval).
@@ -378,6 +393,7 @@ func (c *Config) UserManagementEnabled() bool {
 
 // userMgmtSettings is the validated, resolved form the auth service runs on.
 type userMgmtSettings struct {
+	oidc           *oidcSettings
 	dbPath         string
 	adminEmails    map[string]bool
 	baseURL        *url.URL // no trailing slash, no query or fragment
@@ -528,7 +544,34 @@ func resolveUserManagement(u *UserManagementConfig, measurementDBPath string, ge
 	if set.claimApproval, err = resolveClaimApproval(u.RepeaterClaimApproval); err != nil {
 		return nil, err
 	}
+	if set.oidc, err = resolveOIDC(u.OIDC, getenv); err != nil {
+		return nil, err
+	}
 	return set, nil
+}
+
+type oidcSettings struct {
+	issuer, clientID, clientSecret, name string
+	only                                 bool
+}
+
+func resolveOIDC(c *OIDCConfig, getenv func(string) string) (*oidcSettings, error) {
+	if c == nil {
+		return nil, nil
+	}
+	o := &oidcSettings{issuer: strings.TrimRight(strings.TrimSpace(c.Issuer), "/"), clientID: strings.TrimSpace(c.ClientID),
+		clientSecret: envOrValue(getenv, "CORESCOPE_OIDC_CLIENT_SECRET", c.ClientSecret), name: strings.TrimSpace(c.Name), only: c.Only}
+	u, err := url.Parse(o.issuer)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("userManagement.oidc.issuer must be an https URL with no credentials, query or fragment")
+	}
+	if o.clientID == "" || o.clientSecret == "" {
+		return nil, errors.New("userManagement.oidc needs clientId and a client secret (clientSecret or CORESCOPE_OIDC_CLIENT_SECRET)")
+	}
+	if o.name == "" {
+		o.name = u.Hostname()
+	}
+	return o, nil
 }
 
 // resolveSMTP validates the smtp* keys and fills the TLS mode and port,

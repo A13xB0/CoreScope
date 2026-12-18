@@ -788,7 +788,7 @@
     // An anonymous static build (CSApi.anonymous) sends no cookies, so it
     // cannot log anyone in: every account feature stays off there, and
     // MC_ACCOUNTS_ON_CLASSIC tells the nav to link to classic instead.
-    var userMgmt = (cfg.userManagement && cfg.userManagement.enabled) ? { enabled: true, channelProposals: !!cfg.userManagement.channelProposals, notifications: !!cfg.userManagement.notifications, observerLogins: !!cfg.userManagement.observerLogins } : null;
+    var userMgmt = (cfg.userManagement && cfg.userManagement.enabled) ? { enabled: true, channelProposals: !!cfg.userManagement.channelProposals, notifications: !!cfg.userManagement.notifications, observerLogins: !!cfg.userManagement.observerLogins, oidc: cfg.userManagement.oidc && cfg.userManagement.oidc.name ? { name: String(cfg.userManagement.oidc.name), only: !!cfg.userManagement.oidc.only } : null } : null;
     window.MC_USER_MGMT = CSApi.anonymous ? null : userMgmt;
     window.MC_ACCOUNTS_ON_CLASSIC = !!(CSApi.anonymous && userMgmt);
     // Radio line-of-sight on the map route view: present only when the
