@@ -212,3 +212,24 @@ func TestOIDCAccountDeletesWithTypedConfirm(t *testing.T) {
 		t.Fatal("link survived the account")
 	}
 }
+
+// Someone registers the victim's address with their own password and never
+// confirms it. When the real owner signs in through the provider, that
+// password must not open the account.
+func TestOIDCClaimsPendingAccountWithoutItsPassword(t *testing.T) {
+	f, p := oidcFixture(t, false)
+	hash, _ := users.HashPassword("attacker password here")
+	pending, _ := f.st.CreatePending("victim@example.com", "Victim", hash)
+	p.person = map[string]any{"sub": "SM-FFFFFFFFFF", "email": "victim@example.com", "email_verified": true, "name": "Victim"}
+	if w := p.signIn(t, f, "", nil); sessionOf(w) == "" {
+		t.Fatalf("owner could not sign in: %s", w.Header().Get("Location"))
+	}
+	u, _ := f.st.GetByID(pending.ID)
+	if u.Status != users.StatusActive || u.PasswordHash != "" {
+		t.Fatalf("pending account kept its password: %+v", u)
+	}
+	w := f.do("POST", "/api/auth/login", map[string]string{"email": "victim@example.com", "password": "attacker password here"}, header("Origin", "https://cs.example"))
+	if w.Code == http.StatusOK {
+		t.Fatal("the registrant's password still signs in")
+	}
+}

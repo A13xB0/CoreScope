@@ -84,3 +84,12 @@ func (s *Store) CreateExternal(issuer, subject, email, displayName string, role 
 	}
 	return s.GetByID(id)
 }
+
+// ClaimPendingExternal makes a pending (never confirmed) account active for
+// the person the issuer vouches for, and forgets the password it was
+// registered with: whoever registered it never proved the address, so that
+// password must not open the confirmed owner's account.
+func (s *Store) ClaimPendingExternal(id int64) error {
+	return expectOne(s.db.Exec(`UPDATE users SET status = 'active', password_hash = '', activated_at = ?
+		WHERE id = ? AND status = 'pending'`, unix(s.now()), id))
+}

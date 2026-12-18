@@ -334,7 +334,9 @@ func (a *authService) oidcAccount(who *oidcPerson) (*users.User, string) {
 				return nil, "taken"
 			}
 			if existing.Status == users.StatusPending {
-				if err := a.st.Activate(existing.ID, users.RoleUser, nil); err != nil {
+				// Registered but never confirmed: the confirmed owner takes
+				// it, without the password whoever registered it chose.
+				if err := a.st.ClaimPendingExternal(existing.ID); err != nil {
 					return nil, "failed"
 				}
 			}
