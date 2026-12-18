@@ -741,6 +741,33 @@ at its registered height instead of the assumed one, and a decommissioned repeat
   keeps what you typed and shows the saved values under the form: *Save* again replaces them,
   *Cancel* keeps them.
 
+### Sign in through your own login service (optional)
+
+If your network already has one login across its sites, CoreScope can use it: any OpenID Connect
+provider that supports the authorization code flow with PKCE and a client secret. Register
+`<publicBaseUrl>/api/auth/oidc/callback` as the redirect URI, then add to `userManagement`:
+
+```json
+"oidc": {
+  "issuer": "https://login.example.org",
+  "clientId": "corescope",
+  "clientSecret": "",
+  "name": "Example",
+  "only": false
+}
+```
+
+- **The button:** the sign-in page shows *Sign in with Example* above the email form. `name`
+  defaults to the issuer's host name.
+- **The secret:** put it in `CORESCOPE_OIDC_CLIENT_SECRET` rather than the file if you prefer.
+- **Accounts:** CoreScope asks for `openid profile email` and reads the person from the
+  provider's userinfo endpoint. An account is found by the provider's subject. On a first visit
+  it links an existing account with the same confirmed email (`email_verified`), or makes one.
+- **`only: true`** hides the email and password forms, so every account comes from the
+  provider. Address and password changes then happen at the provider.
+- **Leave it out** and nothing changes. An `oidc` block that is present but incomplete stops the
+  server at startup, so don't add an empty one.
+
 ### Observer MQTT logins (optional)
 
 `userManagement.observerLogins` lets every user request a personal MQTT login for their observers,
