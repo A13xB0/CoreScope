@@ -14,6 +14,7 @@ var e2eRoutes func(s *Server, r *mux.Router)
 // paths are not registered and fall through to the SPA handler like any
 // unknown path.
 func (s *Server) registerAuthRoutes(r *mux.Router) {
+	s.registerOIDCRoutes(r)
 	// CORS preflight for the bearer routes. gorilla/mux does not run
 	// middleware on a method mismatch, so without this route an OPTIONS on
 	// a POST-only path would answer 405 before corsMiddleware could. A
@@ -21,18 +22,18 @@ func (s *Server) registerAuthRoutes(r *mux.Router) {
 	r.MatcherFunc(func(req *http.Request, _ *mux.RouteMatch) bool {
 		return req.Method == http.MethodOptions && bearerCORSPath(req.URL.Path)
 	}).HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	r.HandleFunc("/api/auth/register", s.requireOrigin(s.handleRegister)).Methods("POST")
-	r.HandleFunc("/api/auth/activate", s.requireOrigin(s.handleActivate)).Methods("POST")
-	r.HandleFunc("/api/auth/login", s.requireOrigin(s.handleLogin)).Methods("POST")
-	r.HandleFunc("/api/auth/device-token", s.handleDeviceToken).Methods("POST")
+	r.HandleFunc("/api/auth/register", s.oidcOnly(s.requireOrigin(s.handleRegister))).Methods("POST")
+	r.HandleFunc("/api/auth/activate", s.oidcOnly(s.requireOrigin(s.handleActivate))).Methods("POST")
+	r.HandleFunc("/api/auth/login", s.oidcOnly(s.requireOrigin(s.handleLogin))).Methods("POST")
+	r.HandleFunc("/api/auth/device-token", s.oidcOnly(s.handleDeviceToken)).Methods("POST")
 	r.HandleFunc("/api/auth/logout", s.handleLogout).Methods("POST") // origin check inside (cookie path only)
 	r.HandleFunc("/api/auth/me", s.withUser(s.handleMe)).Methods("GET")
-	r.HandleFunc("/api/auth/forgot", s.requireOrigin(s.handleForgot)).Methods("POST")
-	r.HandleFunc("/api/auth/reset", s.requireOrigin(s.handleReset)).Methods("POST")
+	r.HandleFunc("/api/auth/forgot", s.oidcOnly(s.requireOrigin(s.handleForgot))).Methods("POST")
+	r.HandleFunc("/api/auth/reset", s.oidcOnly(s.requireOrigin(s.handleReset))).Methods("POST")
 	r.HandleFunc("/api/account", s.withUser(s.handleAccountPatch)).Methods("PATCH")
 	r.HandleFunc("/api/account", s.withUser(s.handleAccountDelete)).Methods("DELETE")
-	r.HandleFunc("/api/account/password", s.withUser(s.handleAccountPassword)).Methods("POST")
-	r.HandleFunc("/api/account/email", s.withUser(s.handleAccountEmail)).Methods("POST")
+	r.HandleFunc("/api/account/password", s.oidcOnly(s.withUser(s.handleAccountPassword))).Methods("POST")
+	r.HandleFunc("/api/account/email", s.oidcOnly(s.withUser(s.handleAccountEmail))).Methods("POST")
 	r.HandleFunc("/api/account/confirm-email", s.requireOrigin(s.handleConfirmEmail)).Methods("POST")
 	r.HandleFunc("/api/account/sessions", s.withUser(s.handleAccountSessions)).Methods("GET")
 	r.HandleFunc("/api/account/sessions/{id}", s.withUser(s.handleAccountSessionDelete)).Methods("DELETE")

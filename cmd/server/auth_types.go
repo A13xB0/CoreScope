@@ -20,6 +20,8 @@ type meResponse struct {
 	DisplayName string     `json:"displayName"`
 	Role        users.Role `json:"role"`
 	CSRFToken   string     `json:"csrfToken"`
+	// NoPassword: the account signs in only through userManagement.oidc.
+	NoPassword bool `json:"noPassword,omitempty"`
 	// Scopes: a device token's granted scopes, so an app can check what it
 	// holds after an update or a restore; absent for a browser session.
 	Scopes []string `json:"scopes,omitempty"`
@@ -122,6 +124,9 @@ type emailChangeRequest struct {
 
 type passwordConfirmRequest struct {
 	CurrentPassword string `json:"currentPassword"`
+	// Confirm is "DELETE" for an account with no password (made by
+	// userManagement.oidc sign-in), which has no password to check.
+	Confirm string `json:"confirm,omitempty"`
 }
 
 type roleRequest struct {
@@ -211,7 +216,7 @@ func rfc3339Ptr(t *time.Time) *string {
 }
 
 func meFrom(u *users.User, sess *users.Session) meResponse {
-	return meResponse{ID: u.ID, Email: u.Email, DisplayName: u.DisplayName, Role: u.Role, CSRFToken: sess.CSRFToken}
+	return meResponse{ID: u.ID, Email: u.Email, DisplayName: u.DisplayName, Role: u.Role, CSRFToken: sess.CSRFToken, NoPassword: u.PasswordHash == ""}
 }
 
 func sessionToJSON(s users.Session, currentID int64) sessionJSON {
