@@ -123,6 +123,11 @@ type Store struct {
 	// pubkey -> rxTime of the last last_seen write (#1598). Guarded by
 	// writerMu, which InsertTransmission holds for its whole body.
 	relayTouched map[string]time.Time
+
+	// shiftedCopies remembers recent payloads to spot a frame whose
+	// path-length byte was corrupted (#2569). Created on first use under
+	// writerMu; safe for concurrent use itself.
+	shiftedCopies *packetpath.ShiftedCopies
 }
 
 // relayTouchDebounce is the minimum interval between two last_seen writes
@@ -318,7 +323,8 @@ func applySchema(db *sql.DB) error {
 			clock_skew_count_24h INTEGER DEFAULT 0,
 			clock_last_naive_at TEXT DEFAULT NULL,
 			can_relay INTEGER DEFAULT 1,
-			can_relay_seen INTEGER DEFAULT 0
+			can_relay_seen INTEGER DEFAULT 0,
+			role TEXT
 		);
 
 		CREATE INDEX IF NOT EXISTS idx_nodes_last_seen ON nodes(last_seen);
@@ -1208,7 +1214,8 @@ func (s *Store) prepareStatements() error {
 			uptime_secs = COALESCE(?, uptime_secs),
 			noise_floor = COALESCE(?, noise_floor),
 			can_relay = COALESCE(?, can_relay),
-			can_relay_seen = CASE WHEN ? IS NULL THEN can_relay_seen ELSE 1 END
+			can_relay_seen = CASE WHEN ? IS NULL THEN can_relay_seen ELSE 1 END,
+			role = COALESCE(?, role)
 		WHERE id = ?
 	`)
 	if err != nil {
@@ -1216,8 +1223,8 @@ func (s *Store) prepareStatements() error {
 	}
 
 	s.stmtUpsertObserver, err = s.db.Prepare(`
-		INSERT INTO observers (id, name, iata, last_seen, first_seen, packet_count, model, firmware, client_version, radio, battery_mv, uptime_secs, noise_floor, can_relay, can_relay_seen)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 1), CASE WHEN ? IS NULL THEN 0 ELSE 1 END)
+		INSERT INTO observers (id, name, iata, last_seen, first_seen, packet_count, model, firmware, client_version, radio, battery_mv, uptime_secs, noise_floor, can_relay, can_relay_seen, role)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 1), CASE WHEN ? IS NULL THEN 0 ELSE 1 END, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = COALESCE(?, name),
 			iata = COALESCE(?, iata),
@@ -1231,7 +1238,8 @@ func (s *Store) prepareStatements() error {
 			uptime_secs = COALESCE(?, uptime_secs),
 			noise_floor = COALESCE(?, noise_floor),
 			can_relay = COALESCE(?, can_relay),
-			can_relay_seen = CASE WHEN ? IS NULL THEN can_relay_seen ELSE 1 END
+			can_relay_seen = CASE WHEN ? IS NULL THEN can_relay_seen ELSE 1 END,
+			role = COALESCE(?, role)
 	`)
 	if err != nil {
 		return err
@@ -1303,6 +1311,10 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	if rxTime == "" {
 		rxTime = ingestNow
 	}
+
+	// Record every copy, so the clean one is known when a shifted copy
+	// arrives (#2569); a shifted copy's hops are payload bytes.
+	shifted := s.shiftedCopyLocked(data, rxTime)
 
 	var txID int64
 	isNew := false
@@ -1421,7 +1433,7 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 		// #2329: only a unique prefix proves which node transmitted. Liveness
 		// takes one of any length, pathTrust limits mapping evidence only,
 		// with the same prefix snapshot as the stored path.
-		if pathHopsTransmitted(data) {
+		if pathHopsTransmitted(data) && !shifted {
 			s.touchRelayNodesLocked(resolvedPubkeys(resolvePath(hops, prefixIdx)), rxTime)
 		}
 		// #1690: bump transmissions.last_seen so cold-load can filter on
@@ -1516,6 +1528,9 @@ type ObserverMeta struct {
 	// (`repeat:off`), which causes the server-side disambiguator to
 	// exclude this observer's pubkey from path-hop candidate sets.
 	CanRelay *bool
+	// Role is the firmware role from the /status field `role` (#2733), as
+	// sent; nil when absent. Not evidence of relaying: that is CanRelay.
+	Role *string
 }
 
 // UpsertObserver inserts or updates an observer using the current wall-clock
@@ -1551,7 +1566,7 @@ func (s *Store) upsertObserverAt(id, name, iata string, meta *ObserverMeta, last
 	normalizedIATA := strings.TrimSpace(strings.ToUpper(iata))
 
 	u := observerUpsert{id: id, name: name, iata: normalizedIATA, lastSeen: lastSeen, ingestNow: ingestNow, packets: packets}
-	u.model, u.firmware, u.clientVersion, u.radio, u.batteryMv, u.uptimeSecs, u.noiseFloor, u.canRelay = observerMetaColumns(meta)
+	u.model, u.firmware, u.clientVersion, u.radio, u.batteryMv, u.uptimeSecs, u.noiseFloor, u.canRelay, u.role = observerMetaColumns(meta)
 
 	if err := s.upsertObserver(u); err != nil {
 		s.Stats.WriteErrors.Add(1)
@@ -1570,7 +1585,7 @@ type observerUpsert struct {
 	id, name, iata, lastSeen, ingestNow string
 	packets                             int // added to packet_count
 
-	model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay interface{}
+	model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay, role interface{}
 }
 
 // upsertObserver writes u with an UPDATE, and INSERTs only when no row has
@@ -1591,7 +1606,7 @@ func (s *Store) upsertObserver(u observerUpsert) error {
 // one.
 func (s *Store) updateObserver(u observerUpsert) (bool, error) {
 	res, err := s.stmtUpdateObserver.Exec(
-		u.name, u.iata, u.ingestNow, u.lastSeen, u.packets, u.model, u.firmware, u.clientVersion, u.radio, u.batteryMv, u.uptimeSecs, u.noiseFloor, u.canRelay, u.canRelay,
+		u.name, u.iata, u.ingestNow, u.lastSeen, u.packets, u.model, u.firmware, u.clientVersion, u.radio, u.batteryMv, u.uptimeSecs, u.noiseFloor, u.canRelay, u.canRelay, u.role,
 		u.id,
 	)
 	if err != nil {
@@ -1604,8 +1619,8 @@ func (s *Store) updateObserver(u observerUpsert) (bool, error) {
 // insertObserver is the INSERT ... ON CONFLICT DO UPDATE fallback.
 func (s *Store) insertObserver(u observerUpsert) error {
 	_, err := s.stmtUpsertObserver.Exec(
-		u.id, u.name, u.iata, u.lastSeen, u.lastSeen, u.packets, u.model, u.firmware, u.clientVersion, u.radio, u.batteryMv, u.uptimeSecs, u.noiseFloor, u.canRelay, u.canRelay,
-		u.name, u.iata, u.ingestNow, u.lastSeen, u.packets, u.model, u.firmware, u.clientVersion, u.radio, u.batteryMv, u.uptimeSecs, u.noiseFloor, u.canRelay, u.canRelay,
+		u.id, u.name, u.iata, u.lastSeen, u.lastSeen, u.packets, u.model, u.firmware, u.clientVersion, u.radio, u.batteryMv, u.uptimeSecs, u.noiseFloor, u.canRelay, u.canRelay, u.role,
+		u.name, u.iata, u.ingestNow, u.lastSeen, u.packets, u.model, u.firmware, u.clientVersion, u.radio, u.batteryMv, u.uptimeSecs, u.noiseFloor, u.canRelay, u.canRelay, u.role,
 	)
 	return err
 }
@@ -1625,7 +1640,7 @@ func (s *Store) insertObserver(u observerUpsert) error {
 // observer arrives moments later and creates the row through the normal path.
 func (s *Store) UpsertObserverRetained(id, name, iata string, meta *ObserverMeta) error {
 	normalizedIATA := strings.TrimSpace(strings.ToUpper(iata))
-	model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay := observerMetaColumns(meta)
+	model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay, role := observerMetaColumns(meta)
 
 	_, err := s.db.Exec(`
 		UPDATE observers SET
@@ -1639,10 +1654,11 @@ func (s *Store) UpsertObserverRetained(id, name, iata string, meta *ObserverMeta
 			uptime_secs = COALESCE(?, uptime_secs),
 			noise_floor = COALESCE(?, noise_floor),
 			can_relay = COALESCE(?, can_relay),
-			can_relay_seen = CASE WHEN ? IS NULL THEN can_relay_seen ELSE 1 END
+			can_relay_seen = CASE WHEN ? IS NULL THEN can_relay_seen ELSE 1 END,
+			role = COALESCE(?, role)
 		WHERE id = ?`,
 		name, normalizedIATA, model, firmware, clientVersion, radio,
-		batteryMv, uptimeSecs, noiseFloor, canRelay, canRelay, id,
+		batteryMv, uptimeSecs, noiseFloor, canRelay, canRelay, role, id,
 	)
 	if err != nil {
 		s.Stats.WriteErrors.Add(1)
@@ -1654,10 +1670,13 @@ func (s *Store) UpsertObserverRetained(id, name, iata string, meta *ObserverMeta
 // observerMetaColumns flattens an *ObserverMeta into the driver args the
 // observer upserts bind. A nil field stays nil so the COALESCE in the SQL
 // leaves the existing column untouched (#1290).
-func observerMetaColumns(meta *ObserverMeta) (model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay interface{}) {
+func observerMetaColumns(meta *ObserverMeta) (model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay, role interface{}) {
 	if meta != nil {
 		if meta.Model != nil {
 			model = *meta.Model
+		}
+		if meta.Role != nil {
+			role = *meta.Role
 		}
 		if meta.Firmware != nil {
 			firmware = *meta.Firmware
@@ -1689,7 +1708,7 @@ func observerMetaColumns(meta *ObserverMeta) (model, firmware, clientVersion, ra
 			}
 		}
 	}
-	return model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay
+	return model, firmware, clientVersion, radio, batteryMv, uptimeSecs, noiseFloor, canRelay, role
 }
 
 // Close checkpoints the WAL and closes the database.
@@ -2396,6 +2415,25 @@ func pathHopsTransmitted(data *PacketData) bool {
 		return false
 	}
 	return packetpath.PathHopsTransmitted(data.RouteType, byte(data.PayloadType))
+}
+
+// shiftedCopyLocked records data's frame and reports whether it is a shifted
+// copy of a recent one: its path-length byte over-claimed hops, so its last
+// hops are the start of the real payload (#2569, packetpath.ShiftedCopies).
+// Such a frame often decodes cleanly, which decodeError cannot catch.
+// MUST be called with writerMu held (lazy init).
+func (s *Store) shiftedCopyLocked(data *PacketData, rxTime string) bool {
+	if data.RawHex == "" {
+		return false
+	}
+	if s.shiftedCopies == nil {
+		s.shiftedCopies = packetpath.NewShiftedCopies(packetpath.ShiftedCapacity)
+	}
+	at, err := time.Parse(time.RFC3339, rxTime)
+	if err != nil {
+		at = time.Now().UTC()
+	}
+	return s.shiftedCopies.Observe(data.RawHex, at)
 }
 
 // touchRelayNodesLocked refreshes nodes.last_seen for nodes observed as
